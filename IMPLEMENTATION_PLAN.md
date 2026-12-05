@@ -1,0 +1,151 @@
+# Implementation Plan — 48-Hour Library Claim Agent
+
+## Planning assumptions
+- Total actual work target: approximately 19 hours, within the 48-hour window.
+- First inspect the provided reference/starter materials; do not assume they match this proposed architecture.
+- Reserve time for ground truth, evaluation, demo recording and documentation.
+- The core claim packet, evidence provenance and honest uncertainty are more important than polish.
+
+## Milestones
+
+### M0 — Understand the assignment and reference (about 1 hour)
+- [ ] Read the full assignment and inspect all supplied assets/reference code.
+- [ ] Run the reference/starter locally.
+- [ ] Record reusable components and what must be independently implemented.
+- [ ] Create a requirement-to-test checklist.
+- [ ] Identify any unavailable APIs, credentials or device limitations.
+
+**Exit condition:** working understanding of reference and a validated implementation direction.
+
+### M1 — Ground truth and capture setup (about 1.5 hours)
+- [ ] Choose a room with >=60 books, >=2 shelves, >=8 non-book items.
+- [ ] Record book count and every legible title.
+- [ ] Tape-measure room length, width and ceiling height.
+- [ ] Hand-measure 20 spines.
+- [ ] Hand-check 15 book prices using a consistent source type.
+- [ ] List non-book objects and categories.
+- [ ] Identify a metric reference visible during the sweep.
+- [ ] Select primary and second pricing countries.
+
+**Exit condition:** ground-truth sheet exists before tuning.
+
+### M2 — Contracts, persistence and API skeleton (about 1.5 hours)
+- [ ] Define Pydantic schemas matching the assignment output.
+- [ ] Define SQLite persistence and frame storage.
+- [ ] Implement sweep creation and frame/event ingestion.
+- [ ] Add stable IDs and evidence references.
+- [ ] Add packet retrieval/status endpoints.
+- [ ] Add schema and validation tests.
+
+**Exit condition:** a valid mostly-empty packet can be created and exported with frame references.
+
+### M3 — Live camera, voice and sweep guidance (about 3 hours)
+- [ ] Build minimal camera/microphone interface.
+- [ ] Verify the selected real-time voice API with a minimal test.
+- [ ] Implement start/stop sweep and country selection.
+- [ ] Add voice guidance for slow down, move closer, glare/blur and missed shelf.
+- [ ] Support interruption/correction.
+- [ ] Stream inventory/status updates to the UI.
+- [ ] Keep capture usable if downstream analysis is slow.
+
+**Exit condition:** one continuous sweep can be performed with audible agent interaction and visible live updates.
+
+### M4 — Frame quality, detection and reconciliation (about 2.5 hours)
+- [ ] Sample frames at a practical rate; increase sampling when needed.
+- [ ] Run blur/brightness/glare/occlusion checks.
+- [ ] Save frames and metadata.
+- [ ] Detect books, including horizontal stacks.
+- [ ] Detect non-book objects.
+- [ ] Associate detections across adjacent frames to avoid duplicate counting.
+- [ ] Keep provisional detections separate from reconciled inventory.
+
+**Exit condition:** stable item candidates with saved evidence references.
+
+### M5 — Spine OCR and identification (about 2 hours)
+- [ ] Crop detected spine regions.
+- [ ] Run OCR and preserve raw visible text.
+- [ ] Interpret title/author/publisher from the crop.
+- [ ] Resolve metadata/edition only with supporting evidence.
+- [ ] Mark unreadable or ambiguous books unidentified/needs review.
+- [ ] Evaluate against the hand-read ground truth.
+
+**Exit condition:** measured title/count metrics are available; no forced guesses.
+
+### M6 — Metric scale and room measurement (about 2 hours)
+- [ ] Implement the selected calibration method.
+- [ ] Correct for perspective where feasible.
+- [ ] Measure spine height/thickness from calibrated geometry.
+- [ ] Calculate shelf run from reconciled shelf/book positions.
+- [ ] Derive room floor/wall/shelved-wall areas only where geometry is observable.
+- [ ] Mark unsupported measurements unknown or review-required.
+- [ ] Compare against tape measurements and 20-spine sample.
+
+**Exit condition:** method and error are documented; no uncalibrated centimetre claims.
+
+### M7 — Pricing and non-book valuation (about 1.5 hours)
+- [ ] Implement provider interface for replacement and used values.
+- [ ] Retrieve prices for resolved books in primary locale.
+- [ ] Preserve source URL/name, retrieval date, currency and condition.
+- [ ] Label converted values; do not silently substitute them for local listings.
+- [ ] Retrieve local prices for same 10 books in second country.
+- [ ] Route rare/signed/antiquarian books to appraisal.
+- [ ] Retrieve exact or range values for non-book objects; unknown artwork goes to appraisal.
+- [ ] Compare 15 books with hand-checked prices.
+
+**Exit condition:** every included value has provenance and price evaluation is recorded.
+
+### M8 — Validation, packet, report and checker (about 1.5 hours)
+- [ ] Validate all frame references.
+- [ ] Validate price provenance and currency/locale metadata.
+- [ ] Enforce appraisal exclusions.
+- [ ] Validate measurement scale metadata.
+- [ ] Compute totals deterministically.
+- [ ] Generate JSON and HTML/PDF from the same validated object.
+- [ ] Add review queue with reason codes.
+- [ ] If core is stable, implement independent checker findings.
+
+**Exit condition:** packet is internally consistent and generated within five minutes after sweep.
+
+### M9 — Evaluation, demo and documentation (about 2.5 hours)
+- [ ] Run the full ground-truth evaluation.
+- [ ] Report every pass bar, including failures.
+- [ ] Measure latency by stage and cost per sweep.
+- [ ] Record three worst failures, root causes and next fixes.
+- [ ] Write architecture note.
+- [ ] Write failure log.
+- [ ] Verify README setup under 15 minutes.
+- [ ] Verify `.env.example` and remove secrets.
+- [ ] Record one-take demo <=6 minutes.
+- [ ] Final clean run from documented setup.
+
+**Exit condition:** all six deliverables are ready and claims are supported by recorded evidence.
+
+## Suggested 19-hour budget
+
+| Workstream | Estimate |
+|---|---:|
+| Reference inspection | 1.0 h |
+| Ground truth | 1.5 h |
+| Schemas/persistence/API | 1.5 h |
+| Live camera/voice/guidance | 3.0 h |
+| Quality/detection/reconciliation | 2.5 h |
+| OCR/identification | 2.0 h |
+| Scale/measurement | 2.0 h |
+| Pricing/non-book valuation | 1.5 h |
+| Packet/report/checker | 1.5 h |
+| Evaluation/demo/docs | 2.5 h |
+| **Total** | **19.0 h** |
+
+Treat these as planning estimates, not guarantees. If an API or measurement approach proves infeasible, reduce scope transparently rather than hiding the limitation.
+
+## Priority and cut line
+**Never cut:** ground truth, saved evidence, price provenance, deterministic totals, review queue, honest failure reporting, demo and evaluation.
+
+**Cut first if behind:** visual polish, deployment/auth, multi-room support, floor plan, condition grading, smart-glasses integration and checker stretch goal.
+
+## Daily/session update protocol
+At the end of each work block update:
+- `SESSION_HANDOFF.md`: current state and next action.
+- `DECISIONS.md`: material choices and rationale.
+- This plan: check only tasks actually completed.
+- Add test command and result; do not mark a task done based on code written but not run.
