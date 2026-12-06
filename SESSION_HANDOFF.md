@@ -1,7 +1,25 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation and local spine OCR before making the packet available. Whole-room evaluation is deferred.
+**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Whole-room evaluation is deferred.
+
+## India/INR pricing
+
+The saved Android sweep `eb15ab6e-b856-4c77-a059-eaf579673c0b` retained two inventory lines. At 02:22 IST on 7 December 2026, the live lookup retrieved an available English paperback for **INR 775.00** from Bookscape. Its exact listing covers the CAPF Assistant Commandants guide for Papers I and II, which matches the saved spine reading. The offer lists ISBN 9789394987715 for the replacement equivalent. The captured copy's edition and ISBN remain null. The amount is the listed book price, with any delivery charges determined separately. [Bookscape product](https://bookscape.com/product-details/comprehensive-guide-to-capf-assistant-commandants-examination-paper-1-2-9789394987715)
+
+The independent Bookchor lookup returned no verified used listing for the CAPF work. Its used amount stayed null, and the unreadable line has two null amounts. The review queue records both results. The actual saved-sweep lookup took 5,660.84 ms. Totals were INR 775.00 for new replacement and INR 0.00 for accepted used offers, with one line excluded from all financial totals. [Saved valuation](data/india-pricing/sweep-valuation.json) · [Used-book source](https://www.bookchor.com/search/)
+
+Chrome End sweep ran the real lookup and downloaded a two-book ZIP from the byte-identical wide and close frame pair. Pricing there took 4,122.98 ms. The report links to the Bookscape offer, and both JPEGs match the saved originals. Deterministic tests cover independent new and used offers, ambiguous listings, missing used value, appraisal for signed and high-value books, retailer parsing and export after lookup failure. The appraisal threshold is INR 10,000 for this slice. [Priced browser ZIP](data/india-pricing/browser-priced-pair.zip)
+
+```powershell
+$env:TESSERACT_CMD = (Resolve-Path data/ocr-tools/portable/tesseract.exe).Path
+.venv\Scripts\python.exe data\replay_android_reconciliation.py --ocr --price
+.venv\Scripts\python.exe data\check_browser_reconciliation.py
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_pricing.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+All seven pricing tests passed in 3.248 seconds. The full suite passed all 30 tests in 63.805 seconds. Ruff lint and formatting, mypy, the JavaScript syntax check and the staged Git whitespace check passed. Used-market coverage beyond the tested source, whole-room pricing evaluation and the US comparison remain open.
 
 ## M5 spine reading
 

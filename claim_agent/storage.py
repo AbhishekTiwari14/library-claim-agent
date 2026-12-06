@@ -22,6 +22,7 @@ from .models import (
     Room,
     Sweep,
     SweepInput,
+    Valuation,
 )
 from .packet import calculate_totals
 
@@ -59,6 +60,9 @@ class Storage:
                 );
                 CREATE TABLE IF NOT EXISTS identifications (
                     sweep_id TEXT PRIMARY KEY REFERENCES reconciliations(sweep_id), result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS valuations (
+                    sweep_id TEXT PRIMARY KEY REFERENCES identifications(sweep_id), result TEXT NOT NULL
                 );
             """)
 
@@ -268,6 +272,26 @@ class Storage:
                 "ON CONFLICT(sweep_id) DO UPDATE SET result=excluded.result",
                 (str(sweep_id), result.model_dump_json()),
             )
+            db.execute("DELETE FROM valuations WHERE sweep_id = ?", (str(sweep_id),))
+
+    @staticmethod
+    def valuation(db: sqlite3.Connection, sweep_id: UUID) -> Valuation | None:
+        row = db.execute(
+            "SELECT result FROM valuations WHERE sweep_id = ?", (str(sweep_id),)
+        ).fetchone()
+        return Valuation.model_validate_json(row["result"]) if row else None
+
+    def save_valuation(
+        self, sweep_id: UUID, identified: Identification, result: Valuation
+    ) -> None:
+        with self.connection(write=True) as db:
+            if self.identification(db, sweep_id) != identified:
+                raise HTTPException(409, "Spine readings changed. Retry pricing.")
+            db.execute(
+                "INSERT INTO valuations (sweep_id, result) VALUES (?, ?) "
+                "ON CONFLICT(sweep_id) DO UPDATE SET result=excluded.result",
+                (str(sweep_id), result.model_dump_json()),
+            )
 
     def packet(self, sweep_id: UUID) -> Packet:
         key = (str(sweep_id),)
@@ -286,8 +310,10 @@ class Storage:
             rows = db.execute(
                 "SELECT * FROM books WHERE sweep_id = ? ORDER BY rowid", key
             ).fetchall()
-            reconciled = self.identification(db, sweep_id) or self.reconciliation(
-                db, sweep_id
+            reconciled = (
+                self.valuation(db, sweep_id)
+                or self.identification(db, sweep_id)
+                or self.reconciliation(db, sweep_id)
             )
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
@@ -309,5 +335,7 @@ class Storage:
             books=books,
             items=[],
             review_queue=reviews,
-            totals=calculate_totals(books, []),
+            totals=calculate_totals(
+                books, [], currency=sweep["currency"], market=sweep["country"]
+            ),
         )

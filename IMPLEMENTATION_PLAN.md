@@ -94,9 +94,9 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 **Exit condition:** method and error are documented; no uncalibrated centimetre claims.
 
 ### M7 — Pricing and non-book valuation (about 1.5 hours)
-- [ ] Implement provider interface for replacement and used values.
-- [ ] Retrieve prices for resolved books in primary locale.
-- [ ] Preserve source URL/name, retrieval date, currency and condition.
+- [x] Implement independent India/INR new and used offer lookups for English print books.
+- [x] Verify one sourced primary-market replacement equivalent from the Android sweep and preserve seller, URL, retrieval date, currency, condition and match basis.
+- [ ] Establish primary-market coverage for the evaluation inventory and verify used-market prices where available.
 - [ ] Label converted values; do not silently substitute them for local listings.
 - [ ] Retrieve local prices for same 10 books in second country.
 - [ ] Route rare/signed/antiquarian books to appraisal.

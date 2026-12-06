@@ -194,6 +194,14 @@ byId("end").onclick = async () => {
     } catch {
       finishMessage = "Sweep ended. Spine reading unavailable.";
     }
+    if (finishMessage === "Sweep ended.") {
+      status("capture", "Checking book prices…");
+      try {
+        await request(session.base + "/price", { method: "POST" }, 45000);
+      } catch {
+        finishMessage = "Sweep ended. Book pricing unavailable.";
+      }
+    }
     byId("packet").href = session.base + "/packet";
     byId("export").href = session.base + "/export";
     byId("packet").hidden = byId("export").hidden = false;

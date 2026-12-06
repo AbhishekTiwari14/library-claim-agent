@@ -1,9 +1,32 @@
+from decimal import Decimal
 from html import escape
+from urllib.parse import urlsplit
 
-from .models import Book, Item, Packet, Totals
+from .models import Book, Item, Packet, Price, Totals
 
 
-def calculate_totals(books: list[Book], items: list[Item]) -> Totals:
+def accepted_price(price: Price, currency: str, market: str, condition: str) -> bool:
+    return bool(
+        price.amount is not None
+        and 0 < price.amount < float("inf")
+        and price.currency == currency
+        and price.market == market
+        and price.condition == condition
+        and price.converted is False
+        and price.seller
+        and price.source
+        and price.retrieved_at
+        and price.match_basis
+        and price.listing_title
+        and price.listing_format
+        and price.url
+        and urlsplit(price.url).scheme == "https"
+    )
+
+
+def calculate_totals(
+    books: list[Book], items: list[Item], *, currency: str, market: str
+) -> Totals:
     ordinary = [book for book in books if book.status == "identified"]
     ranges = []
     for item in items:
@@ -14,25 +37,38 @@ def calculate_totals(books: list[Book], items: list[Item]) -> Totals:
             and cost.high is not None
         ):
             ranges.append((cost.low, cost.high))
-    included_books = sum(
-        b.replacement_cost.amount is not None or b.used_value.amount is not None
-        for b in ordinary
-    )
+    replacement, used = [], []
+    included_books = 0
+    for book in ordinary:
+        new_ok = accepted_price(book.replacement_cost, currency, market, "new")
+        used_ok = accepted_price(book.used_value, currency, market, "used")
+        included_books += new_ok or used_ok
+        if new_ok:
+            replacement.append(Decimal(str(book.replacement_cost.amount)))
+        if used_ok:
+            used.append(Decimal(str(book.used_value.amount)))
     return Totals(
         book_count=len(books),
         books_identified=len(ordinary),
         books_unidentified=sum(b.status == "unidentified" for b in books),
-        books_replacement_cost=sum(
-            b.replacement_cost.amount
-            for b in ordinary
-            if b.replacement_cost.amount is not None
-        ),
-        books_used_value=sum(
-            b.used_value.amount for b in ordinary if b.used_value.amount is not None
-        ),
+        books_replacement_cost=float(sum(replacement)),
+        books_used_value=float(sum(used)),
         items_replacement_cost_low=sum(low for low, high in ranges),
         items_replacement_cost_high=sum(high for low, high in ranges),
         excluded_from_totals=len(books) + len(items) - included_books - len(ranges),
+    )
+
+
+def offer_cell(price: Price, currency: str, market: str, condition: str) -> str:
+    if not accepted_price(price, currency, market, condition):
+        return "<td>No verified offer</td>"
+    assert price.url and price.seller and price.amount is not None
+    assert price.retrieved_at and price.match_basis
+    return (
+        f"<td>{escape(currency)} {price.amount:.2f} · {condition} · "
+        f'<a href="{escape(price.url)}">{escape(price.seller)}</a>'
+        f" · {price.retrieved_at.date().isoformat()} UTC"
+        f"<br>{escape(price.match_basis)}</td>"
     )
 
 
@@ -43,7 +79,14 @@ def report_html(packet_json: str) -> str:
         f"<tr><td>{b.id}</td><td>{escape(b.status)}</td>"
         f"<td>{escape(b.title or '')}</td><td>{escape(b.author or '')}</td>"
         f"<td>{escape(b.publisher or '')}</td><td>"
-        f'<a href="{escape(b.frame_ref)}">Open frame</a></td></tr>'
+        f'<a href="{escape(b.frame_ref)}">Open frame</a></td>'
+        + (
+            offer_cell(b.replacement_cost, sweep.currency, sweep.country, "new")
+            + offer_cell(b.used_value, sweep.currency, sweep.country, "used")
+            if b.status == "identified"
+            else "<td>—</td><td>—</td>"
+        )
+        + "</tr>"
         for b in packet.books
     )
     reviews = "".join(
@@ -66,7 +109,8 @@ Unidentified: {totals.books_unidentified}.</p>
 Included used value: {sweep.currency} {totals.books_used_value:.2f}.
 Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <table><caption>Book observations</caption>
-<thead><tr><th>Book ID</th><th>Status</th><th>Title</th><th>Author</th><th>Publisher</th><th>Evidence</th></tr></thead>
+<thead><tr><th>Book ID</th><th>Status</th><th>Title</th><th>Author</th><th>Publisher</th><th>Evidence</th>
+<th>New replacement</th><th>Used market</th></tr></thead>
 <tbody>{rows}</tbody></table>
 <h2>Review queue</h2><ul>{reviews}</ul>
 <p>Room and spine measurements are unavailable in this export.</p>

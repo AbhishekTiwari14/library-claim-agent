@@ -78,6 +78,13 @@ class PriceSource(BaseModel):
 
 class Price(PriceSource):
     amount: float | None = None
+    market: str | None = None
+    seller: str | None = None
+    condition: str | None = None
+    match_basis: str | None = None
+    listing_title: str | None = None
+    listing_format: str | None = None
+    listing_isbn: str | None = None
 
 
 class PriceRange(PriceSource):
@@ -154,6 +161,10 @@ class Reconciliation(BaseModel):
 
 
 class Identification(Reconciliation):
+    processing_ms: float
+
+
+class Valuation(Reconciliation):
     processing_ms: float
 
 

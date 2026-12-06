@@ -24,9 +24,11 @@ from .models import (
     Packet,
     Reconciliation,
     SweepInput,
+    Valuation,
 )
 from .ocr import identify_spines
 from .packet import report_html
+from .pricing import price_sweep
 from .reconciliation import reconcile_sweep
 from .storage import Storage
 from .voice import voice_connection
@@ -52,6 +54,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post(base + "/identify")
     def identify(sweep_id: UUID) -> Identification:
         return identify_spines(store, sweep_id)
+
+    @app.post(base + "/price")
+    def price(sweep_id: UUID) -> Valuation:
+        return price_sweep(store, sweep_id)
 
     assets = Path(__file__).with_name("static")
     app.mount("/static", StaticFiles(directory=assets), name="static")
