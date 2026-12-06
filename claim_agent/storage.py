@@ -15,6 +15,7 @@ from .models import (
     CaptureEnd,
     Frame,
     FrameBookBox,
+    Identification,
     Packet,
     Reconciliation,
     Review,
@@ -55,6 +56,9 @@ class Storage:
                 );
                 CREATE TABLE IF NOT EXISTS reconciliations (
                     sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id), result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS identifications (
+                    sweep_id TEXT PRIMARY KEY REFERENCES reconciliations(sweep_id), result TEXT NOT NULL
                 );
             """)
 
@@ -250,6 +254,21 @@ class Storage:
             )
         return inventory
 
+    @staticmethod
+    def identification(db: sqlite3.Connection, sweep_id: UUID) -> Identification | None:
+        row = db.execute(
+            "SELECT result FROM identifications WHERE sweep_id = ?", (str(sweep_id),)
+        ).fetchone()
+        return Identification.model_validate_json(row["result"]) if row else None
+
+    def save_identification(self, sweep_id: UUID, result: Identification) -> None:
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO identifications (sweep_id, result) VALUES (?, ?) "
+                "ON CONFLICT(sweep_id) DO UPDATE SET result=excluded.result",
+                (str(sweep_id), result.model_dump_json()),
+            )
+
     def packet(self, sweep_id: UUID) -> Packet:
         key = (str(sweep_id),)
         with self.connection() as db:
@@ -267,7 +286,9 @@ class Storage:
             rows = db.execute(
                 "SELECT * FROM books WHERE sweep_id = ? ORDER BY rowid", key
             ).fetchall()
-            reconciled = self.reconciliation(db, sweep_id)
+            reconciled = self.identification(db, sweep_id) or self.reconciliation(
+                db, sweep_id
+            )
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows

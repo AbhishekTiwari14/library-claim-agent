@@ -96,3 +96,7 @@ The browser submits the acknowledged M2 frame ID to a separate detection request
 An ended sweep with a cached analysis for each frame can publish one reconciliation snapshot through the API. SQLite saves the snapshot atomically. A sweep uses either this snapshot or the existing manual book entry path so the same evidence cannot contribute two kinds of inventory lines. A linked line retains its original frame and all admitted source boxes. Ambiguous proposals carry their own evidence in the review queue and contribute zero books.
 
 The matcher first checks translation and then uses mutual SIFT matches and a RANSAC affine fit for shelf views that differ in scale or viewpoint. A unique spatial match also needs local feature support on this fallback. New lines need inlier features within their own boxes. Unverified links stay in review. Reconciliation happens after capture, and the browser calls it before making the export available.
+
+## D-015 — Local OCR from reconciled frame evidence
+
+End sweep calls a separate Tesseract stage after reconciliation. OCR reads the primary saved box and records the inner text window, rotation and raw text. The inner window reduces interference from neighboring spines. A conservative text filter leaves unsupported fields empty and attaches a review reason. A blank, failed or timed-out read preserves the inventory line and export. The stage stores a separate snapshot with the same inventory IDs and observations.

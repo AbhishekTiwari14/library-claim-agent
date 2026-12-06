@@ -40,7 +40,9 @@ def report_html(packet_json: str) -> str:
     packet = Packet.model_validate_json(packet_json)
     sweep, totals = packet.sweep, packet.totals
     rows = "".join(
-        f"<tr><td>{b.id}</td><td>{escape(b.status)}</td><td>"
+        f"<tr><td>{b.id}</td><td>{escape(b.status)}</td>"
+        f"<td>{escape(b.title or '')}</td><td>{escape(b.author or '')}</td>"
+        f"<td>{escape(b.publisher or '')}</td><td>"
         f'<a href="{escape(b.frame_ref)}">Open frame</a></td></tr>'
         for b in packet.books
     )
@@ -64,7 +66,8 @@ Unidentified: {totals.books_unidentified}.</p>
 Included used value: {sweep.currency} {totals.books_used_value:.2f}.
 Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <table><caption>Book observations</caption>
-<thead><tr><th>Book ID</th><th>Status</th><th>Evidence</th></tr></thead><tbody>{rows}</tbody></table>
+<thead><tr><th>Book ID</th><th>Status</th><th>Title</th><th>Author</th><th>Publisher</th><th>Evidence</th></tr></thead>
+<tbody>{rows}</tbody></table>
 <h2>Review queue</h2><ul>{reviews}</ul>
 <p>Room and spine measurements are unavailable in this export.</p>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>

@@ -71,14 +71,16 @@ The Android handset check passed. The user heard the greeting, interrupted it mi
 **Exit condition:** stable item candidates with saved evidence references.
 
 ### M5 — Spine OCR and identification (about 2 hours)
-- [ ] Crop detected spine regions.
-- [ ] Run OCR and preserve raw visible text.
-- [ ] Interpret title/author/publisher from the crop.
+- [x] Crop reconciled spine regions and retain frame references and both crop bounds.
+- [x] Run local OCR in End sweep and preserve raw text in the export.
+- [x] Populate supported titles and explicitly labelled author/publisher text (tested with fixtures, with a real Android title check).
 - [ ] Resolve metadata/edition only with supporting evidence.
-- [ ] Mark unreadable or ambiguous books unidentified/needs review.
+- [x] Mark unreadable or ambiguous books unidentified and keep export available after an OCR failure.
 - [ ] Evaluate against the hand-read ground truth.
 
 **Exit condition:** measured title/count metrics are available; no forced guesses.
+
+Bench comparison covers the two previously reconciled Android books. Full-room OCR accuracy and edition resolution remain open.
 
 ### M6 — Metric scale and room measurement (about 2 hours)
 - [ ] Implement the selected calibration method.

@@ -112,7 +112,9 @@ class BrowserCaptureTest(unittest.TestCase):
             route.fulfill(response=response, json=data)
 
         waiting: list[Route] = []
+        reading: list[Route] = []
         page.route("**/analysis/*", lambda route: waiting.append(route))
+        page.route("**/identify", lambda route: reading.append(route))
         page.get_by_role("button", name="Start sweep").click()
         expect(page.locator("#frames a")).to_have_count(2, timeout=15000)
         result(waiting[0])
@@ -131,6 +133,9 @@ class BrowserCaptureTest(unittest.TestCase):
         expect(page.locator("#capture")).to_have_text("Reconciling saved frames…")
         expect(page.get_by_role("link", name="Download claim packet")).to_be_hidden()
         waiting[1].continue_()
+        expect(page.locator("#capture")).to_have_text("Reading saved book spines…")
+        expect(page.get_by_role("link", name="Download claim packet")).to_be_hidden()
+        reading[0].continue_()
         expect(page.locator("#capture")).to_have_text("Sweep ended.")
         download = page.get_by_role("link", name="Download claim packet")
         with page.expect_download() as event:

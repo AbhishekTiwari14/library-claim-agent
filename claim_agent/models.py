@@ -48,6 +48,14 @@ class FrameBookBox(BaseModel):
     bbox_xyxy: tuple[int, int, int, int]
 
 
+class SpineReading(FrameBookBox):
+    read_bbox_xyxy: tuple[int, int, int, int]
+    rotation_degrees: Literal[0, 90, 270]
+    raw_text: str | None
+    engine: Literal["Tesseract"] = "Tesseract"
+    processing_ms: float
+
+
 class Room(BaseModel):
     length_m: float | None = None
     width_m: float | None = None
@@ -96,6 +104,9 @@ class Book(BaseModel):
     observations: list[FrameBookBox] = Field(
         default_factory=list, exclude_if=lambda observations: not observations
     )
+    spine_reading: SpineReading | None = Field(
+        default=None, exclude_if=lambda reading: reading is None
+    )
 
 
 class Dimensions(BaseModel):
@@ -140,6 +151,10 @@ class Review(BaseModel):
 class Reconciliation(BaseModel):
     books: list[Book]
     review_queue: list[Review]
+
+
+class Identification(Reconciliation):
+    processing_ms: float
 
 
 class Packet(BaseModel):

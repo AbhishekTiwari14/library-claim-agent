@@ -187,10 +187,17 @@ byId("end").onclick = async () => {
       if (!session.analyzed.has(frame.id)) await analyzeSavedFrame(session, frame);
     }
     await request(session.base + "/reconcile", { method: "POST" }, 120000);
+    status("capture", "Reading saved book spines…");
+    let finishMessage = "Sweep ended.";
+    try {
+      await request(session.base + "/identify", { method: "POST" }, 90000);
+    } catch {
+      finishMessage = "Sweep ended. Spine reading unavailable.";
+    }
     byId("packet").href = session.base + "/packet";
     byId("export").href = session.base + "/export";
     byId("packet").hidden = byId("export").hidden = false;
-    status("capture", "Sweep ended.");
+    status("capture", finishMessage);
     byId("end").hidden = true;
     byId("start").hidden = false;
     lockSettings(false);

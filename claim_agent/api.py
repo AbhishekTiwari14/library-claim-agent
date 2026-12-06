@@ -20,10 +20,12 @@ from .models import (
     BookObservation,
     CaptureEnd,
     Frame,
+    Identification,
     Packet,
     Reconciliation,
     SweepInput,
 )
+from .ocr import identify_spines
 from .packet import report_html
 from .reconciliation import reconcile_sweep
 from .storage import Storage
@@ -46,6 +48,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post(base + "/reconcile")
     def reconcile(sweep_id: UUID) -> Reconciliation:
         return reconcile_sweep(store, sweep_id)
+
+    @app.post(base + "/identify")
+    def identify(sweep_id: UUID) -> Identification:
+        return identify_spines(store, sweep_id)
 
     assets = Path(__file__).with_name("static")
     app.mount("/static", StaticFiles(directory=assets), name="static")

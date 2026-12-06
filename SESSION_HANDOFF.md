@@ -1,7 +1,38 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. M3/M4 displays provisional book proposals and supports explicit post-capture reconciliation for aligned frames. Whole-room detector accuracy and reconciliation across viewpoint changes remain open.
+**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation and local spine OCR before making the packet available. Whole-room evaluation is deferred.
+
+## M5 spine reading
+
+The two reconciled Android books were hand-transcribed before OCR. [Frozen transcription](data/android-spine-reading/manual.json) · [Wide crop](data/android-spine-reading/book-1.png) · [Close crop](data/android-spine-reading/book-2.png)
+
+| Primary frame | Original box | OCR window | Verified OCR outcome |
+|---|---|---|---|
+| `9e21cb29-8275-485f-90f3-57f1b569d922` | `[340, 855, 734, 985]` | `[372, 884, 702, 972]` | Raw text empty. Unidentified with a crop-linked review reason. |
+| `ba837d0e-be44-483a-a466-cd352dcf9ca1` | `[41, 870, 1047, 1052]` | `[121, 910, 967, 1034]` | Main title recovered. Low-confidence subtitle and imprint left for review. |
+
+The hand transcription read the main title and **Paper-I & Paper-II** on the pink spine, with a Drishti Publications mark. The blue strip above belongs to a different book. The bottom crop's raw OCR lines follow.
+
+```text
+2 A Comprehensive Guide to CAPF =
+2 Assistant Commandants (ACs) Examination
+Ke) Paper-l & Paper-ll a
+```
+
+The packet accepted **A Comprehensive Guide to CAPF Assistant Commandants (ACs) Examination**. It left author, publisher, edition and ISBN null. The parser requires explicit role text for author and publisher. Dimensions and prices remain null. Full Android replay OCR took 969.91 ms across the two reconciled lines (352.11 ms wide, 608.47 ms close), with zero API cost. [Saved OCR results](data/android-spine-reading/sweep-reading.json)
+
+An isolated Chrome run exercised End sweep with the original bytes of the wide and close images and the real detector and Tesseract. It downloaded a two-book ZIP with the unreadable line retained for review. Both frame links resolve inside the ZIP, and each JPEG matches its source bytes. Automated OCR tests separately cover explicit title, author and publisher labels, an unreadable crop, and a timeout that still permits export. [Browser ZIP](data/android-spine-reading/browser-ocr-pair.zip)
+
+```powershell
+$env:TESSERACT_CMD = (Resolve-Path data/ocr-tools/portable/tesseract.exe).Path
+.venv\Scripts\python.exe data\replay_android_reconciliation.py --ocr
+.venv\Scripts\python.exe data\check_browser_reconciliation.py
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_ocr.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Local OCR used Tesseract 5.5.3.20260724 and English tessdata_fast 4.1.0. The Windows installer was cancelled, so the executable was extracted into ignored workspace storage and the English data was placed beside it. The latest Chrome End sweep OCR stage took 1,407.85 ms. Both HTML evidence links resolved and the bundled JPEGs decoded. The serial suite passed 23 tests in 43.906 seconds. A parallel rerun hit the existing Windows temporary server log cleanup error after its test assertions passed. Ruff lint and formatting, mypy, JavaScript syntax and staged whitespace checks passed. Whole-room OCR metrics and edition resolution remain open.
 
 ## Cross-frame reconciliation
 

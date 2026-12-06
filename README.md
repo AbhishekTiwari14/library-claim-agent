@@ -56,11 +56,15 @@ To retry a request after a lost response, generate and supply the same UUID on e
 
 ## Reconcile provisional book observations
 
-In the browser, **End sweep** stops capture, waits for frame analysis, reconciles books and unlocks the packet and ZIP download. If reconciliation fails, use **Retry reconciliation** after checking the server. API callers can end capture, call `POST /api/sweeps/{sweep_id}/analysis/{frame_id}` for any saved frame without an analysis, then call `POST /api/sweeps/{sweep_id}/reconcile`. Repeating the frame upload, analysis or reconciliation preserves the count. Use this path on sweeps without manually entered books.
+In the browser, **End sweep** stops capture, waits for frame analysis, reconciles books and reads the saved spines before unlocking the packet and ZIP download. If reconciliation fails, use **Retry reconciliation** after checking the server. API callers can end capture, call `POST /api/sweeps/{sweep_id}/analysis/{frame_id}` for any saved frame without an analysis, then call `POST /api/sweeps/{sweep_id}/reconcile` followed by `POST /api/sweeps/{sweep_id}/identify`. Repeating the frame upload, analysis or reconciliation preserves the count. Use this path on sweeps without manually entered books.
 
 The matcher checks overlap using translation or a local visual-feature affine fit. Ambiguous box links and observations with inadequate feature support go to evidence-linked review. The browser shows provisional frame counts during capture. The reconciled count can be lower than the true count.
 
 ## Reading the packet
+
+Spine OCR uses local Tesseract with its English language data. Install the Windows build and start Uvicorn with `tesseract.exe` on PATH or set `$env:TESSERACT_CMD` to its full path. Run `tesseract --list-langs` to check that `eng` is available. An unavailable engine, unreadable crop or timeout places the line in review and the packet can still be downloaded. [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki) · [English language files](https://github.com/tesseract-ocr/tessdata_fast)
+
+Each `spine_reading` records the primary frame, original detector box, the inner OCR window in original pixel coordinates, rotation, raw recognized lines and elapsed time. The stage joins supported title lines and fills author or publisher from explicit labels. Edition and ISBN remain empty in this stage.
 
 The sweep capture time is the earliest submitted frame timestamp. An explicitly ended browser sweep records elapsed capture seconds. Older sweeps and sweeps without a completion retain a null duration. Scale, shelf run, room geometry, spine dimensions, identification and prices remain unknown until supported. Each unidentified observation adds one to the physical count and one to `excluded_from_totals`, the count of inventory lines excluded from all financial totals. A zero included subtotal is the sum of the available priced lines. The review queue names each unidentified book and preserves the caller's reason.
 
