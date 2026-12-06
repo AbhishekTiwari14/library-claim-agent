@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from .measurement import NO_REFERENCE
 from .models import (
     Book,
     BookObservation,
@@ -20,6 +21,7 @@ from .models import (
     Reconciliation,
     Review,
     Room,
+    SpineMeasurement,
     Sweep,
     SweepInput,
     Valuation,
@@ -63,6 +65,10 @@ class Storage:
                 );
                 CREATE TABLE IF NOT EXISTS valuations (
                     sweep_id TEXT PRIMARY KEY REFERENCES identifications(sweep_id), result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS spine_measurements (
+                    sweep_id TEXT NOT NULL REFERENCES sweeps(id), book_id TEXT NOT NULL,
+                    result TEXT NOT NULL, PRIMARY KEY (sweep_id, book_id)
                 );
             """)
 
@@ -293,6 +299,16 @@ class Storage:
                 (str(sweep_id), result.model_dump_json()),
             )
 
+    def save_spine_measurement(
+        self, sweep_id: UUID, book_id: UUID, result: SpineMeasurement
+    ) -> None:
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO spine_measurements (sweep_id, book_id, result) VALUES (?, ?, ?) "
+                "ON CONFLICT(sweep_id, book_id) DO UPDATE SET result=excluded.result",
+                (str(sweep_id), str(book_id), result.model_dump_json()),
+            )
+
     def packet(self, sweep_id: UUID) -> Packet:
         key = (str(sweep_id),)
         with self.connection() as db:
@@ -315,6 +331,13 @@ class Storage:
                 or self.identification(db, sweep_id)
                 or self.reconciliation(db, sweep_id)
             )
+            measurements = {
+                row["book_id"]: SpineMeasurement.model_validate_json(row["result"])
+                for row in db.execute(
+                    "SELECT book_id, result FROM spine_measurements WHERE sweep_id = ?",
+                    key,
+                )
+            }
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows
@@ -324,6 +347,26 @@ class Storage:
         ]
         if reconciled is not None:
             books, reviews = reconciled.books, reconciled.review_queue
+        for book in books:
+            measurement = measurements.get(str(book.id))
+            if measurement is not None:
+                book.spine_measurement = measurement
+                book.spine_height_cm = measurement.height_cm
+                book.spine_thickness_cm = measurement.thickness_cm
+                if measurement.review_reason:
+                    reviews.append(
+                        Review(
+                            ref_id=book.id,
+                            reason=measurement.review_reason,
+                            frame_ref=measurement.frame_ref,
+                        )
+                    )
+            elif book.spine_height_cm is None and book.spine_thickness_cm is None:
+                reviews.append(
+                    Review(
+                        ref_id=book.id, reason=NO_REFERENCE, frame_ref=book.frame_ref
+                    )
+                )
         return Packet(
             sweep=Sweep(
                 **dict(sweep),

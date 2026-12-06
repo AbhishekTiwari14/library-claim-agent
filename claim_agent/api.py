@@ -4,6 +4,7 @@ from datetime import UTC
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
+from time import perf_counter
 from typing import Annotated
 from uuid import UUID, uuid4
 from zipfile import ZipFile
@@ -16,6 +17,7 @@ from pydantic import AwareDatetime
 from starlette.background import BackgroundTask
 
 from .detection import FrameAnalysis
+from .measurement import measure_spine
 from .models import (
     BookObservation,
     CaptureEnd,
@@ -23,6 +25,8 @@ from .models import (
     Identification,
     Packet,
     Reconciliation,
+    SpineMeasurement,
+    SpineMeasurementInput,
     SweepInput,
     Valuation,
 )
@@ -65,6 +69,34 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/", include_in_schema=False)
     def screen() -> FileResponse:
         return FileResponse(assets / "index.html")
+
+    @app.get(base + "/measure", include_in_schema=False)
+    def measurement_screen(sweep_id: UUID) -> FileResponse:
+        return FileResponse(assets / "measure.html")
+
+    @app.post(base + "/books/{book_id}/spine-measurement")
+    def save_measurement(
+        sweep_id: UUID, book_id: UUID, selection: SpineMeasurementInput
+    ) -> SpineMeasurement:
+        packet = store.packet(sweep_id)
+        book = next((book for book in packet.books if book.id == book_id), None)
+        if book is None:
+            raise HTTPException(404, "Book not found in this sweep.")
+        frame = next(
+            (frame for frame in packet.frames if frame.id == selection.frame_id), None
+        )
+        if frame is None:
+            raise HTTPException(404, "Frame not found in this sweep.")
+        if frame.frame_ref != book.frame_ref and not any(
+            observation.frame_ref == frame.frame_ref
+            for observation in book.observations
+        ):
+            raise HTTPException(409, "Choose a saved frame linked to this book.")
+        started = perf_counter()
+        result = measure_spine(frame, store.evidence_bytes(sweep_id, frame), selection)
+        result.processing_ms = round((perf_counter() - started) * 1000, 2)
+        store.save_spine_measurement(sweep_id, book_id, result)
+        return result
 
     @app.post(base + "/complete")
     def complete(sweep_id: UUID, end: CaptureEnd) -> CaptureEnd:

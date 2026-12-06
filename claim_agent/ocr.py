@@ -249,7 +249,7 @@ def read_book(book: Book, data: bytes, deadline: float) -> tuple[Book, Review]:
     notes = [reason] if reason else []
     if missing:
         notes.append("Unverified fields: " + ", ".join(missing) + ".")
-    notes.append("Edition, ISBN, dimensions and prices remain unverified.")
+    notes.append("Spine OCR did not verify edition, ISBN or prices.")
     updated = Book.model_validate(
         {
             **book.model_dump(),

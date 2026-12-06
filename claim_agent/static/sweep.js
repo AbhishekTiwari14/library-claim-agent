@@ -125,7 +125,7 @@ byId("controls").addEventListener("submit", async event => {
   byId("frames").replaceChildren();
   byId("analysis-result").replaceChildren();
   status("analysis-status", "");
-  byId("packet").hidden = byId("export").hidden = byId("retry").hidden = true;
+  byId("packet").hidden = byId("export").hidden = byId("measure").hidden = byId("retry").hidden = true;
   status("upload", "Waiting for a camera frame.");
   status("capture", "Allow camera access to start your sweep.");
   status("voice-status", "");
@@ -186,7 +186,7 @@ byId("end").onclick = async () => {
     for (const frame of packet.frames) {
       if (!session.analyzed.has(frame.id)) await analyzeSavedFrame(session, frame);
     }
-    await request(session.base + "/reconcile", { method: "POST" }, 120000);
+    const inventory = await request(session.base + "/reconcile", { method: "POST" }, 120000);
     status("capture", "Reading saved book spines…");
     let finishMessage = "Sweep ended.";
     try {
@@ -204,6 +204,8 @@ byId("end").onclick = async () => {
     }
     byId("packet").href = session.base + "/packet";
     byId("export").href = session.base + "/export";
+    byId("measure").href = session.base + "/measure";
+    byId("measure").hidden = !inventory.books.length;
     byId("packet").hidden = byId("export").hidden = false;
     status("capture", finishMessage);
     byId("end").hidden = true;

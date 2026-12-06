@@ -24,10 +24,14 @@ Use this file to record decisions actually made. Entries below are current plann
 **Revisit if:** Never.
 
 ## D-004 — Metric scale must be explicit
-**Status:** Proposed; highest technical risk  
-**Decision:** Use a known reference or confirmed known dimension visible during the same sweep, with a documented scale method. If scale/geometry is not defensible, mark measurements unknown or low confidence.  
-**Reason:** Monocular video alone does not yield centimetres. A known shelf dimension does not automatically reveal room depth.  
-**Trade-off:** Requires calibration and may limit which room measurements can be reported.  
+**Status:** Manual spine calibration implemented and tested on a synthetic angled image. Physical verification is open.
+
+**Decision:** Use the four corners of a known-size rectangle to rectify a single saved frame with an OpenCV planar homography. The operator confirms that the reference and spine faces share a plane and marks the spine corners. Store both corrected edge lengths for each dimension and leave dimensions null when the reference or edges are unusable.
+
+**Reason:** Monocular video alone does not yield centimetres. A known shelf dimension does not automatically reveal room depth.
+
+**Trade-off:** Manual picks and planar alignment affect accuracy. Shelf run and room geometry still need supporting measurements.
+
 **Revisit if:** Ground-truth trials demonstrate a better method with comparable effort.
 
 ## D-005 — Retrieval-only pricing

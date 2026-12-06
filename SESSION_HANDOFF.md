@@ -1,7 +1,27 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Whole-room evaluation is deferred.
+**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
+
+## M6 manual spine calibration
+
+After End sweep, open **Measure book spines** for a sweep with books. Select a saved frame linked to a book and mark the reference and spine corners. The operator supplies the rectangle's width and height and confirms that its face is flush with the spine. The app uses an OpenCV planar homography and averages the two corrected lengths for each dimension. SQLite persists the original frame ID and reference, rectangle dimensions, selected corners, edge endpoints and lengths, method, confidence and processing time. The JSON and HTML are included in the existing ZIP. Without usable calibration, the dimensions remain null and review is linked to the saved frame.
+
+The synthetic reference measured 10 × 6 cm in the scene before projection. The synthetic spine was 12 cm high and 3 cm thick. The API recovered **12.00 × 3.00 cm** and the saved result survived reopening the app against the same storage. The Chrome test used a 390-pixel viewport, clicked the original corners through the scaled canvas, reloaded the page and downloaded the ZIP. Both dimensions were within 0.15 cm on that fixture, and the exported PNG matched the uploaded bytes. The manual browser check used desktop Chrome. The API rejects frames outside the book's evidence, and accepts alternate linked observations. The no-reference export and unusable corner selections produced nulls and review reasons. [Synthetic ZIP](data/calibrated-spine-fixture/claim-packet.zip) · [Extracted report](data/calibrated-spine-fixture/export/report.html)
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/measure.js
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All 35 tests passed in 83.916 seconds. Ruff lint and format checks, mypy, both JavaScript syntax checks and the staged Git whitespace check passed. One synthetic API export recorded 7.22 ms for frame-byte verification and geometry, with zero provider cost. The initial test case for reversed points was corrected to rotate the starting edge by one corner. Reversing the points while still starting across the thickness is valid.
+
+The physical check still needs the Android camera, a tape-measured rectangle and spines in a shared plane at several angles and distances. Check manual selection repeatability, lens distortion and sensitivity to depth offsets before reporting physical error. Shelf run and room geometry remain open.
 
 ## India/INR pricing
 

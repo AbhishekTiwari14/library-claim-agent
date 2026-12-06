@@ -226,7 +226,7 @@ class ReconciliationTest(unittest.TestCase):
             ]
             self.assertEqual(item["evidence"]["frame_ref"], frames[1]["frame_ref"])
             self.assertEqual(item["evidence"]["bbox_xyxy"], pan(spanning, 18))
+            reviews = client.get(base + "/packet").json()["review_queue"]
             self.assertEqual(
-                client.get(base + "/packet").json()["review_queue"],
-                result["review_queue"],
+                reviews[: len(result["review_queue"])], result["review_queue"]
             )

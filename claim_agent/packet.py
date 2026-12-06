@@ -72,6 +72,21 @@ def offer_cell(price: Price, currency: str, market: str, condition: str) -> str:
     )
 
 
+def spine_cell(book: Book) -> str:
+    measurement = book.spine_measurement
+    if (
+        measurement is None
+        or measurement.height_cm is None
+        or measurement.thickness_cm is None
+    ):
+        return "<td>Unmeasured</td>"
+    return (
+        f"<td>{measurement.height_cm:.2f} cm high, {measurement.thickness_cm:.2f} cm thick"
+        f"<br>Manual planar calibration ({measurement.confidence} confidence)"
+        f'<br><a href="{escape(measurement.frame_ref)}">Open measurement frame</a></td>'
+    )
+
+
 def report_html(packet_json: str) -> str:
     packet = Packet.model_validate_json(packet_json)
     sweep, totals = packet.sweep, packet.totals
@@ -80,6 +95,7 @@ def report_html(packet_json: str) -> str:
         f"<td>{escape(b.title or '')}</td><td>{escape(b.author or '')}</td>"
         f"<td>{escape(b.publisher or '')}</td><td>"
         f'<a href="{escape(b.frame_ref)}">Open frame</a></td>'
+        + spine_cell(b)
         + (
             offer_cell(b.replacement_cost, sweep.currency, sweep.country, "new")
             + offer_cell(b.used_value, sweep.currency, sweep.country, "used")
@@ -92,8 +108,8 @@ def report_html(packet_json: str) -> str:
     reviews = "".join(
         f"<li>{r.ref_id} — {escape(r.reason)}"
         + (
-            f' <a href="{escape(r.evidence.frame_ref)}">Open frame</a>'
-            if r.evidence
+            f' <a href="{escape(frame_ref)}">Open frame</a>'
+            if (frame_ref := r.evidence.frame_ref if r.evidence else r.frame_ref)
             else ""
         )
         + "</li>"
@@ -110,9 +126,9 @@ Included used value: {sweep.currency} {totals.books_used_value:.2f}.
 Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <table><caption>Book observations</caption>
 <thead><tr><th>Book ID</th><th>Status</th><th>Title</th><th>Author</th><th>Publisher</th><th>Evidence</th>
-<th>New replacement</th><th>Used market</th></tr></thead>
+<th>Spine dimensions</th><th>New replacement</th><th>Used market</th></tr></thead>
 <tbody>{rows}</tbody></table>
 <h2>Review queue</h2><ul>{reviews}</ul>
-<p>Room and spine measurements are unavailable in this export.</p>
+<p>Room and shelf run measurements are unavailable in this export.</p>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>
 """

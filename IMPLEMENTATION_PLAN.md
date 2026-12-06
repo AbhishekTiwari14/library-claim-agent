@@ -83,12 +83,11 @@ The Android handset check passed. The user heard the greeting, interrupted it mi
 Bench comparison covers the two previously reconciled Android books. Full-room OCR accuracy and edition resolution remain open.
 
 ### M6 — Metric scale and room measurement (about 2 hours)
-- [ ] Implement the selected calibration method.
-- [ ] Correct for perspective where feasible.
-- [ ] Measure spine height/thickness from calibrated geometry.
+- [x] Implement manual known-size rectangular calibration for a saved spine frame.
+- [x] Verify perspective correction and spine height/thickness on synthetic angled geometry.
 - [ ] Calculate shelf run from reconciled shelf/book positions.
 - [ ] Derive room floor/wall/shelved-wall areas only where geometry is observable.
-- [ ] Mark unsupported measurements unknown or review-required.
+- [x] Export null spine dimensions and a review reason without usable calibration.
 - [ ] Compare against tape measurements and 20-spine sample.
 
 **Exit condition:** method and error are documented; no uncalibrated centimetre claims.

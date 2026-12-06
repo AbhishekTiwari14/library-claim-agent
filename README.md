@@ -60,6 +60,16 @@ In the browser, **End sweep** stops capture, waits for frame analysis, reconcile
 
 The matcher checks overlap using translation or a local visual-feature affine fit. Ambiguous box links and observations with inadequate feature support go to evidence-linked review. The browser shows provisional frame counts during capture. The reconciled count can be lower than the true count.
 
+## Measure a spine from a saved frame
+
+During capture, include a rectangle with measured width and height. Keep its face flush with the spine in the same frame and make all four corners of both shapes visible. After **End sweep**, choose **Measure book spines**. Select a book and one of its linked frames, enter the rectangle's dimensions in centimetres and confirm the shared plane.
+
+1. Mark the four rectangle corners in perimeter order. The first two should span the rectangle's known width.
+2. Mark the four spine corners in perimeter order. The first two should be on the same end of the spine, across its thickness.
+3. Choose **Save measurement**, then **Download claim packet** for the updated ZIP.
+
+OpenCV maps the four reference corners to a metric plane. The app averages the two corrected edges for each dimension. It records the frame ID, original pixel coordinates, reference dimensions, individual edge lengths, method, confidence and processing time. API callers can submit the same inputs to `POST /api/sweeps/{sweep_id}/books/{book_id}/spine-measurement`. The confirmation relies on the operator to verify the shared plane. If no reference is submitted or the geometry is unusable, the export carries null dimensions and a review reason. Room geometry and shelf run are outside this calibration. Physical accuracy still needs a tape-measure check.
+
 ## Reading the packet
 
 Spine OCR uses local Tesseract with its English language data. Install the Windows build and start Uvicorn with `tesseract.exe` on PATH or set `$env:TESSERACT_CMD` to its full path. Run `tesseract --list-langs` to check that `eng` is available. An unavailable engine, unreadable crop or timeout places the line in review and the packet can still be downloaded. [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki) · [English language files](https://github.com/tesseract-ocr/tessdata_fast)

@@ -221,9 +221,10 @@ class PersistenceTest(unittest.TestCase):
                     "excluded_from_totals": 1,
                 },
             )
-            self.assertEqual(
-                packet["review_queue"], [{"ref_id": book["id"], "reason": REASON}]
-            )
+            identity_review, measurement_review = packet["review_queue"]
+            self.assertEqual(identity_review, {"ref_id": book["id"], "reason": REASON})
+            self.assertIn("known-size rectangle", measurement_review["reason"])
+            self.assertEqual(measurement_review["frame_ref"], book["frame_ref"])
             (frame,) = packet["frames"]
             self.assertEqual(frame["frame_ref"], book["frame_ref"])
             self.assertEqual(frame["captured_at"], "2026-01-02T07:00:00Z")
@@ -238,7 +239,8 @@ class PersistenceTest(unittest.TestCase):
             links = Links()
             links.feed(html)
             self.assertCountEqual(
-                links.targets, [book["frame_ref"], "claim_packet.json"]
+                links.targets,
+                [book["frame_ref"], book["frame_ref"], "claim_packet.json"],
             )
             self.assertIn(REASON, html)
             self.assertIn("fixture", html)

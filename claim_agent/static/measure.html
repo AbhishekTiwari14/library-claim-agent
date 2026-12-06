@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Measure book spines</title>
+  <link rel="stylesheet" href="/static/sweep.css">
+  <script type="module" src="/static/measure.js"></script>
+</head>
+<body>
+<main>
+  <h1>Measure book spines</h1>
+  <a id="export">Download claim packet</a>
+  <p>Choose a saved frame that shows the book and a known-size rectangle flush with the spine face.</p>
+  <form id="measurement" style="display:block">
+    <fieldset id="controls" disabled>
+      <legend>Manual calibration</legend>
+      <div class="measurement-fields">
+        <label>Book<select id="book"></select></label>
+        <label>Saved frame<select id="frame"></select></label>
+        <label>Reference width (cm)<input id="width" type="number" step="any"></label>
+        <label>Reference height (cm)<input id="height" type="number" step="any"></label>
+      </div>
+      <label class="plane"><input id="plane" type="checkbox"> The reference face and spine share a plane</label>
+      <p id="instructions"></p>
+      <canvas id="corners" aria-label="Saved frame for selecting measurement corners" hidden></canvas>
+      <a id="evidence" target="_blank" rel="noopener" hidden>Open original frame</a>
+      <p>
+        <button id="undo" type="button" disabled>Undo point</button>
+        <button id="reset" type="button" disabled>Clear points</button>
+        <button id="save" type="submit" disabled>Save measurement</button>
+      </p>
+    </fieldset>
+  </form>
+  <p id="result" role="status"></p>
+</main>
+</body>
+</html>

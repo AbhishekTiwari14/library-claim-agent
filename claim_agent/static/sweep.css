@@ -15,3 +15,9 @@ section { border-top: 1px solid #bac5bc; margin-top: 1.2rem; }
 h2 { font-size: 1.15rem; }
 a { color: #185543; text-underline-offset: .15em; }
 :focus-visible { outline: 3px solid #b16c2b; outline-offset: 2px; }
+.measurement-fields { display: flex; flex-wrap: wrap; gap: .8rem; }
+.measurement-fields select { max-width: 100%; font: inherit; padding: .5rem; }
+.measurement-fields label { min-width: 0; }
+.plane { display: flex; align-items: center; margin-top: .5rem; }
+.plane input { width: 1.2rem; min-height: 1.2rem; }
+#corners { width: 100%; height: auto; cursor: crosshair; }

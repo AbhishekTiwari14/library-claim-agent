@@ -1,7 +1,14 @@
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    StringConstraints,
+)
 
 
 class Input(BaseModel):
@@ -54,6 +61,39 @@ class SpineReading(FrameBookBox):
     raw_text: str | None
     engine: Literal["Tesseract"] = "Tesseract"
     processing_ms: float
+
+
+PixelPoint = tuple[FiniteFloat, FiniteFloat]
+
+
+class CalibrationReference(Input):
+    width_cm: FiniteFloat
+    height_cm: FiniteFloat
+    corners_px: list[PixelPoint] = Field(max_length=4)
+    same_plane_confirmed: bool = False
+
+
+class SpineMeasurementInput(Input):
+    frame_id: UUID
+    reference: CalibrationReference | None = None
+    spine_corners_px: list[PixelPoint] = Field(default_factory=list, max_length=4)
+
+
+class MeasuredEdge(BaseModel):
+    endpoints_px: tuple[PixelPoint, PixelPoint]
+    length_cm: float
+
+
+class SpineMeasurement(SpineMeasurementInput):
+    frame_ref: str
+    method: Literal["manual_planar_homography"] = "manual_planar_homography"
+    confidence: Literal["medium"] | None = None
+    height_edges: list[MeasuredEdge] = Field(default_factory=list)
+    thickness_edges: list[MeasuredEdge] = Field(default_factory=list)
+    height_cm: float | None = None
+    thickness_cm: float | None = None
+    review_reason: str | None = None
+    processing_ms: float | None = None
 
 
 class Room(BaseModel):
@@ -114,6 +154,9 @@ class Book(BaseModel):
     spine_reading: SpineReading | None = Field(
         default=None, exclude_if=lambda reading: reading is None
     )
+    spine_measurement: SpineMeasurement | None = Field(
+        default=None, exclude_if=lambda measurement: measurement is None
+    )
 
 
 class Dimensions(BaseModel):
@@ -153,6 +196,7 @@ class Review(BaseModel):
     evidence: FrameBookBox | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    frame_ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Reconciliation(BaseModel):

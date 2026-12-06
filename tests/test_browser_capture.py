@@ -12,6 +12,7 @@ from zipfile import ZipFile
 import httpx2
 from playwright.sync_api import Browser, Route, expect, sync_playwright
 from test_evidence import live_server
+from test_measurement import HEIGHT, WIDTH, measurement_fixture
 
 
 class BrowserCaptureTest(unittest.TestCase):
@@ -101,6 +102,42 @@ class BrowserCaptureTest(unittest.TestCase):
         )
         self.assertTrue(packet["frames"][0]["captured_at"].endswith("Z"))
         self.assertTrue(page.locator("video").evaluate("v => v.srcObject === null"))
+
+    def test_manual_corner_selection_and_calibrated_zip(self):
+        base, frame, _, data, selection = measurement_fixture(self.api)
+        page = self.page
+        page.goto(str(self.api.base_url).rstrip("/") + base + "/measure")
+        canvas = page.locator("#corners")
+        expect(canvas).to_be_visible()
+        page.get_by_label("Reference width (cm)").fill("10")
+        page.get_by_label("Reference height (cm)").fill("6")
+        page.get_by_role("checkbox").check()
+        bounds = canvas.bounding_box()
+        assert bounds is not None
+        for x, y in (
+            selection["reference"]["corners_px"] + selection["spine_corners_px"]
+        ):
+            canvas.click(
+                position={
+                    "x": x * bounds["width"] / WIDTH,
+                    "y": y * bounds["height"] / HEIGHT,
+                }
+            )
+        expect(page.locator("#instructions")).to_have_text(
+            "Check the points and save the measurement."
+        )
+        page.get_by_role("button", name="Save measurement").click()
+        expect(page.get_by_role("status")).to_contain_text("cm thick")
+        page.reload()
+        expect(page.get_by_role("status")).to_contain_text("cm thick")
+        with page.expect_download() as event:
+            page.get_by_role("link", name="Download claim packet").click()
+        with ZipFile(event.value.path()) as archive:
+            (book,) = json.loads(archive.read("claim_packet.json"))["books"]
+            self.assertAlmostEqual(book["spine_height_cm"], 12, delta=0.15)
+            self.assertAlmostEqual(book["spine_thickness_cm"], 3, delta=0.15)
+            self.assertEqual(archive.read(book["spine_measurement"]["frame_ref"]), data)
+            self.assertEqual(book["spine_measurement"]["frame_id"], frame["id"])
 
     def test_provisional_boxes_appear_during_active_capture(self):
         page = self.page
