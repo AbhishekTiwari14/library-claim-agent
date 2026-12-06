@@ -8,9 +8,21 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from google.genai import types
+from google.genai.live import AsyncLive
 from test_evidence import CAPTURED, SWEEP, fixture_image
+from websockets.client import ClientProtocol
+from websockets.uri import parse_uri
 
 from claim_agent.api import create_app
+
+
+def rejected_handshake():
+    protocol = ClientProtocol(parse_uri("wss://example.invalid/live?key=private-key"))
+    protocol.receive_data(
+        b"HTTP/1.0 400 private-reason\r\nX-Fixture: private-header\r\n\r\nprivate-body"
+    )
+    assert protocol.handshake_exc is not None
+    return protocol.handshake_exc
 
 
 class SimulatedSession:
@@ -142,6 +154,75 @@ class CaptureApiTest(unittest.TestCase):
             ) as ws:
                 self.assertIn("GOOGLE_API_KEY", ws.receive_json()["message"])
             provider.assert_not_called()
+
+    def test_voice_retries_one_rejected_handshake_then_greets(self):
+        session = SimulatedSession()
+        attempts = 0
+
+        @asynccontextmanager
+        async def connect(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise rejected_handshake()
+            yield session
+
+        with (
+            patch.dict(os.environ, GOOGLE_API_KEY="private-key"),
+            patch.object(AsyncLive, "connect", side_effect=connect) as provider,
+            self.assertLogs("claim_agent.voice", level="WARNING") as logs,
+            self.client.websocket_connect(
+                self.base + "/voice", headers=self.headers
+            ) as ws,
+        ):
+            self.assertEqual(ws.receive_json()["type"], "available")
+            ws.send_text("start")
+            self.assertEqual(ws.receive_json()["type"], "ready")
+            self.assertEqual(ws.receive_bytes(), b"hi")
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(len(session.inputs), 1)
+        self.assertIn("Retrying Gemini Live handshake", logs.output[0])
+        self.assertNotIn("private-", logs.output[0])
+
+    def test_two_rejected_handshakes_leave_frame_capture_available(self):
+        @asynccontextmanager
+        async def connect(**kwargs):
+            raise rejected_handshake()
+            yield  # pragma: no cover
+
+        with (
+            patch.dict(os.environ, GOOGLE_API_KEY="private-key"),
+            patch.object(AsyncLive, "connect", side_effect=connect) as provider,
+            self.assertLogs("claim_agent.voice", level="WARNING") as logs,
+            self.client.websocket_connect(
+                self.base + "/voice", headers=self.headers
+            ) as ws,
+        ):
+            self.assertEqual(ws.receive_json()["type"], "available")
+            ws.send_text("start")
+            self.assertEqual(ws.receive_json()["type"], "error")
+        self.assertEqual(provider.call_count, 2)
+        failure_log = logs.output[-1]
+        self.assertIn("InvalidMessage, cause=ValueError", failure_log)
+        self.assertIn("parser=websockets/http11.py:250", failure_log)
+        self.assertIn("reason=status line protocol is not HTTP/1.1", failure_log)
+        self.assertIn("rejected_protocol=HTTP/1.0, rejected_status=400", failure_log)
+        self.assertNotRegex(
+            "\n".join(logs.output), r"private-|X-Fixture|example\.invalid"
+        )
+        image = fixture_image()
+        frame = (
+            self.client.post(
+                self.base + "/frames",
+                data={"captured_at": CAPTURED},
+                files={"image": ("fixture.png", image, "image/png")},
+            )
+            .raise_for_status()
+            .json()
+        )
+        self.assertEqual(
+            self.client.get(self.base + "/" + frame["frame_ref"]).content, image
+        )
 
     def test_bidirectional_audio_and_interrupted_payload(self):
         session = SimulatedSession()

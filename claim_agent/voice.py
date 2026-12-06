@@ -2,19 +2,26 @@ import asyncio
 import logging
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from uuid import UUID
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import live, types
+from websockets.exceptions import InvalidMessage, InvalidStatus
 
+from .live_diagnostics import parser_diagnostic
 from .storage import Storage
 
 
 @asynccontextmanager
 async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
     config = types.LiveConnectConfig(
+        # python-genai #3426: the SDK appends /ws/ to this base URL.
+        http_options=types.HttpOptions(
+            api_version="v1beta",
+            base_url="https://generativelanguage.googleapis.com",
+        ),
         response_modalities=[types.Modality.AUDIO],
         system_instruction=(
             "You guide a spoken home library sweep. Answer the speaker's actual question briefly. "
@@ -25,13 +32,27 @@ async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
         ),
     )
+    model = os.environ.get("GEMINI_LIVE_MODEL") or "gemini-3.8-live"
     async with (
         genai.Client(api_key=key, vertexai=False).aio as client,
-        client.live.connect(
-            model=os.environ.get("GEMINI_LIVE_MODEL") or "gemini-3.8-live",
-            config=config,
-        ) as session,
+        AsyncExitStack() as stack,
     ):
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(15):
+                    session = await stack.enter_async_context(
+                        client.live.connect(model=model, config=config)
+                    )
+                break
+            except InvalidMessage as exc:
+                if attempt == 1:
+                    raise
+                cause = exc.__cause__ or exc.__context__
+                parser = parser_diagnostic(cause) if cause is not None else ""
+                logging.getLogger(__name__).warning(
+                    "Retrying Gemini Live handshake after InvalidMessage%s",
+                    f" ({parser})" if parser else "",
+                )
         yield session
 
 
@@ -113,11 +134,22 @@ async def voice_connection(socket: WebSocket, store: Storage, sweep_id: UUID) ->
     except HTTPException as exc:
         await socket.send_json({"type": "error", "message": exc.detail})
     except Exception as exc:  # noqa: BLE001 -- isolate provider failures from capture and redact SDK details
-        # SDK exceptions may contain provider request metadata. Keep it server-side.
-        logging.getLogger(__name__).warning(
-            "Sweep voice failed (%s)", type(exc).__name__
+        # SDK messages and tracebacks can contain credentials and response data.
+        cause = exc.__cause__ or exc.__context__
+        status = exc.response.status_code if isinstance(exc, InvalidStatus) else None
+        parser = (
+            parser_diagnostic(cause)
+            if isinstance(exc, InvalidMessage) and cause is not None
+            else ""
         )
-        with suppress(RuntimeError, OSError):
+        logging.getLogger(__name__).warning(
+            "Sweep voice failed (%s, cause=%s, HTTP status=%s%s)",
+            type(exc).__name__,
+            type(cause).__name__ if cause else None,
+            status,
+            f", {parser}" if parser else "",
+        )
+        with suppress(RuntimeError, OSError, WebSocketDisconnect):
             await socket.send_json(
                 {
                     "type": "error",
@@ -125,5 +157,5 @@ async def voice_connection(socket: WebSocket, store: Storage, sweep_id: UUID) ->
                 }
             )
     finally:
-        with suppress(RuntimeError, OSError):
+        with suppress(RuntimeError, OSError, WebSocketDisconnect):
             await socket.close()
