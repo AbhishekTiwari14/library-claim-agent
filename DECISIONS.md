@@ -71,3 +71,20 @@ Use this file to record decisions actually made. Entries below are current plann
 **Reason:** The assignment explicitly tests accuracy and honest failure analysis.  
 **Trade-off:** Evaluation takes time that might otherwise go to features.  
 **Revisit if:** Never omit failures; reduce feature scope instead.
+
+## D-011 — M2 evidence persistence and export
+
+The approved M2 slice uses FastAPI and Pydantic with SQLite metadata and immutable original JPEG/PNG files. A frame upload and a book observation are separate requests. Each book has its own ID and a composite foreign key to the frame in the same sweep, allowing multiple explicit observations to share evidence. Callers can supply UUIDs for retries. The server rejects conflicting content for an existing ID.
+
+The portable ZIP holds the JSON, its derived HTML report, and the sweep's frames at the same relative paths used by both documents. Frame metadata records the UTC capture instant, pixel dimensions and SHA-256. The API checks the stored bytes when a book claims a frame and before serving evidence or exporting a packet. The sweep capture timestamp is its earliest supplied frame timestamp. Duration and unmeasured dimensions remain null.
+
+For M2, `excluded_from_totals` counts inventory lines with no included valuation. An unidentified book contributes to the physical count and carries null price amounts. Financial subtotals sum eligible lines in code. Synthetic examples use isolated temporary storage, a visible image label and `sweep.data_kind = "fixture"`. See [the restart and evidence tests](tests/test_evidence.py).
+
+## D-012 — Browser capture and voice for the first M3 block
+
+FastAPI serves a small HTML/JavaScript screen, the M2 HTTP API and a sweep-scoped voice WebSocket on one origin. This allows one USB port forward and requires no frontend build. Full-size JPEG evidence goes directly to M2. The server's acknowledgement supplies the displayed dimensions and relative frame link. A failed upload retains the original bytes, timestamp and UUID for retry. Capture completion is stored separately so earlier M2 sweeps retain their unknown durations.
+
+The live guide uses the reference's Gemini Live provider and interruption pattern. The browser streams mono 16 kHz PCM over a separate WebSocket. The server holds the provider key. When the provider reports interruption, the browser stops scheduled 24 kHz sources and resets the playback clock. Evidence images stay local to the capture service in this block. Provider choice is provisional pending an audible Android conversation.
+## D-013 — Frame-local book proposals
+
+The browser submits the acknowledged M2 frame ID to a separate detection request. Local CPU YOLOv10n inference runs outside SQLite transactions and the camera/voice loops. SQLite retains one successful analysis per frame ID. The result contains pixel boxes and confidence under shared frame evidence. These proposals remain outside claim lines. The model is a desk baseline pending whole-room evaluation.

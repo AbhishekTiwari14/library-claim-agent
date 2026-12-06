@@ -30,25 +30,29 @@
 **Exit condition:** ground-truth sheet exists before tuning.
 
 ### M2 — Contracts, persistence and API skeleton (about 1.5 hours)
-- [ ] Define Pydantic schemas matching the assignment output.
-- [ ] Define SQLite persistence and frame storage.
-- [ ] Implement sweep creation and frame/event ingestion.
-- [ ] Add stable IDs and evidence references.
-- [ ] Add packet retrieval/status endpoints.
-- [ ] Add schema and validation tests.
+- [x] Define Pydantic schemas matching the assignment output.
+- [x] Define SQLite persistence and original-resolution frame storage.
+- [x] Implement sweep creation, frame ingestion and the explicit unidentified-book observation requested for M2.
+- [x] Add stable IDs and sweep-scoped evidence references.
+- [x] Add packet retrieval and count-status endpoints.
+- [x] Add schema and validation tests.
 
 **Exit condition:** a valid mostly-empty packet can be created and exported with frame references.
 
+Verified with seven application tests, including a two-process restart, relocation of an extracted ZIP and a byte-for-byte comparison with the submitted frame. The supported observation enters through `POST /books` under the sweep. A general-purpose event stream remains outside this slice.
+
 ### M3 — Live camera, voice and sweep guidance (about 3 hours)
-- [ ] Build minimal camera/microphone interface.
+- [x] Build minimal camera/microphone interface (verified in desktop Chrome with synthetic devices).
 - [ ] Verify the selected real-time voice API with a minimal test.
-- [ ] Implement start/stop sweep and country selection.
+- [x] Implement start/stop sweep and country/currency confirmation against the M2 API.
 - [ ] Add voice guidance for slow down, move closer, glare/blur and missed shelf.
 - [ ] Support interruption/correction.
 - [ ] Stream inventory/status updates to the UI.
 - [ ] Keep capture usable if downstream analysis is slow.
 
 **Exit condition:** one continuous sweep can be performed with audible agent interaction and visible live updates.
+
+Partial M3 verification covers full-stream-size evidence, upload acknowledgement and retry, camera-only operation, and simulated interruption of queued audio. Credentialed Gemini turns and Android audio/camera behavior still require a handset test. Inventory corrections, scene-aware guidance and live inventory remain open.
 
 ### M4 — Frame quality, detection and reconciliation (about 2.5 hours)
 - [ ] Sample frames at a practical rate; increase sampling when needed.
@@ -57,7 +61,7 @@
 - [ ] Detect books, including horizontal stacks.
 - [ ] Detect non-book objects.
 - [ ] Associate detections across adjacent frames to avoid duplicate counting.
-- [ ] Keep provisional detections separate from reconciled inventory.
+- [x] Keep provisional detections separate from reconciled inventory (cached frame analysis, verified packet isolation).
 
 **Exit condition:** stable item candidates with saved evidence references.
 

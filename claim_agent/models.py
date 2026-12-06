@@ -1,0 +1,136 @@
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class SweepInput(Input):
+    id: UUID = Field(default_factory=uuid4)
+    country: Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
+    currency: Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
+    device: str | None = None
+    data_kind: Literal["real", "fixture"] = "real"
+
+
+class BookObservation(Input):
+    id: UUID = Field(default_factory=uuid4)
+    frame_ref: str
+    status: Literal["unidentified"]
+    review_reason: str = Field(min_length=1)
+
+
+class Sweep(SweepInput):
+    captured_at: AwareDatetime | None
+    duration_s: float | None = None
+
+
+class CaptureEnd(Input):
+    ended_at: AwareDatetime
+    duration_s: float = Field(ge=0, allow_inf_nan=False)
+
+
+class Frame(BaseModel):
+    id: UUID
+    frame_ref: str
+    captured_at: AwareDatetime
+    media_type: str
+    width_px: int
+    height_px: int
+    sha256: str
+
+
+class Room(BaseModel):
+    length_m: float | None = None
+    width_m: float | None = None
+    height_m: float | None = None
+    floor_area_m2: float | None = None
+    wall_area_m2: float | None = None
+    shelved_wall_area_m2: float | None = None
+    scale_method: str | None = None
+    confidence: float | None = None
+
+
+class PriceSource(BaseModel):
+    currency: str | None = None
+    source: str | None = None
+    url: str | None = None
+    retrieved_at: AwareDatetime | None = None
+    converted: bool | None = None
+    condition_assumed: str | None = None
+
+
+class Price(PriceSource):
+    amount: float | None = None
+
+
+class PriceRange(PriceSource):
+    low: float | None = None
+    high: float | None = None
+
+
+class Book(BaseModel):
+    id: UUID
+    shelf: str | None = None
+    position: int | None = None
+    frame_ref: str
+    status: Literal["identified", "unidentified", "needs_appraisal"]
+    title: str | None = None
+    author: str | None = None
+    publisher: str | None = None
+    edition: str | None = None
+    isbn: str | None = None
+    spine_height_cm: float | None = None
+    spine_thickness_cm: float | None = None
+    id_confidence: float | None = None
+    replacement_cost: Price = Field(default_factory=Price)
+    used_value: Price = Field(default_factory=Price)
+
+
+class Dimensions(BaseModel):
+    w: float | None = None
+    h: float | None = None
+    d: float | None = None
+
+
+class Item(BaseModel):
+    id: UUID
+    category: str | None = None
+    description: str | None = None
+    material: str | None = None
+    brand_model: str | None = None
+    frame_ref: str
+    dimensions_cm: Dimensions = Field(default_factory=Dimensions)
+    status: Literal["priced", "range", "needs_appraisal"] | None = None
+    replacement_cost: PriceRange = Field(default_factory=PriceRange)
+    confidence: float | None = None
+
+
+class Totals(BaseModel):
+    book_count: int
+    books_identified: int
+    books_unidentified: int
+    shelf_run_m: float | None = None
+    books_replacement_cost: float
+    books_used_value: float
+    items_replacement_cost_low: float
+    items_replacement_cost_high: float
+    excluded_from_totals: int
+
+
+class Review(BaseModel):
+    ref_id: UUID
+    reason: str
+
+
+class Packet(BaseModel):
+    sweep: Sweep
+    room: Room
+    books: list[Book]
+    items: list[Item]
+    totals: Totals
+    review_queue: list[Review]
+    frames: list[Frame]

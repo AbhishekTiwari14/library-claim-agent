@@ -1,0 +1,80 @@
+# Library Contents Claim Agent
+
+Start a sweep in your browser, confirm the country and currency, and save timestamped evidence from the camera. With a server-side Gemini key the guide can speak and take interruptions. The existing API accepts explicit unidentified-book observations and exports portable claim packets. [Synthetic M2 example](examples/m2-fixture/report.html)
+
+## Run locally
+
+From the project directory on Windows with Python 3.12 installed:
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+New-Item -ItemType Directory -Force models | Out-Null
+curl.exe -fLsS https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx -o models/yolov10n.onnx
+.venv\Scripts\python.exe -m uvicorn claim_agent.api:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+Open the [sweep screen](http://localhost:8000/) or [interactive API](http://localhost:8000/docs). FastAPI serves the page, uploads and voice WebSocket on port 8000. SQLite metadata and original uploads live in `data/` by default. To use a different directory, set `$env:LIBRARY_CLAIM_DATA` before starting the server.
+
+### Optional live voice
+
+In the PowerShell window used to launch Uvicorn, enter a Gemini API key with Live access. This prompt masks the key. The app reads the server process environment. It also accepts `GEMINI_API_KEY`. The model defaults to `gemini-3.8-live` and can be set through `GEMINI_LIVE_MODEL`. Restart the server after changing these settings.
+
+```powershell
+$env:GOOGLE_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Gemini API key' -AsSecureString)).Password
+.venv\Scripts\python.exe -m uvicorn claim_agent.api:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+**Start sweep** requests the rear-facing camera and microphone independently. With voice connected, the guide receives microphone audio, greets the user and answers spoken questions. Evidence images stay on the M2 path. When voice is unavailable, the screen gives a reason, releases the microphone and continues camera capture.
+
+The first frame is taken when the preview is playing. The next is scheduled eight seconds after each acknowledgement. The canvas uses the stream's actual pixel dimensions, including after a change of orientation. Each acknowledged frame has a size and link. A failed upload offers **Retry upload** with the same bytes, timestamp and ID. **End sweep** releases media, waits for the current upload, then records the capture duration. If ending fails, the screen offers **Retry end sweep**. A frame upload creates zero books.
+
+### Android Chrome over USB
+
+1. Start the Windows server on port 8000. On the Android phone enable Developer options and USB debugging, unlock it and connect it with a data-capable USB cable. Open Chrome on the phone and accept its USB debugging authorization prompt when it appears.
+2. In Windows Chrome open `chrome://inspect/#devices` and enable **Discover USB devices**. Once the handset appears, select **Port forwarding** and enable forwarding.
+3. Enter **8000** for the device port and **127.0.0.1:8000** for the computer address. Select **Done**. On the phone open **http://localhost:8000/** in Chrome and press **Start sweep**. Allow camera and microphone when prompted. [Chrome USB forwarding instructions](https://developer.chrome.com/docs/devtools/remote-debugging/local-server)
+4. For the handset check, open an acknowledged frame and inspect its dimensions. With the key configured, interrupt the spoken greeting with “Which part of the room should I show after the shelves?” Listen for queued speech to stop and for an answer to that question. End the sweep and open its packet to check the frame reference and zero book count.
+
+## From frame to export
+
+1. Send `POST /api/sweeps` with `{"country":"IN","currency":"INR"}`. Use its returned UUID for `{sweep_id}` below. Country and currency use uppercase two- and three-letter codes. Device is optional.
+2. Send `POST /api/sweeps/{sweep_id}/frames` as a multipart form with `image` (JPEG or PNG) and `captured_at` (a timestamp including its UTC offset). The service decodes the image for validation and saves the submitted bytes. Limits are 32 MiB and 64 megapixels per frame. The response includes the stable `frame_ref`, UTC timestamp, pixel dimensions and SHA-256 digest. Open `GET /api/sweeps/{sweep_id}/{frame_ref}` to retrieve it. The inventory is still empty.
+3. If a book was observed, send `POST /api/sweeps/{sweep_id}/books` with the returned reference and a specific reason. For example:
+
+   ```json
+   {
+     "frame_ref": "frames/<returned-frame-id>.png",
+     "status": "unidentified",
+     "review_reason": "Spine lettering is unreadable in this frame."
+   }
+   ```
+
+4. Use `GET /api/sweeps/{sweep_id}/status` for counts or `GET /api/sweeps/{sweep_id}/packet` for the current JSON. Download `GET /api/sweeps/{sweep_id}/export` and extract the ZIP. Move the entire extracted folder together. Both `report.html` and `claim_packet.json` refer to local files under `frames/`.
+
+To retry a request after a lost response, generate and supply the same UUID on each attempt. Use `id` for sweep and observation JSON, and `frame_id` for the frame form. Repeating identical input under that ID returns the stored result. Conflicting reuse returns HTTP 409. If the caller omits the ID, each submission creates a new record.
+
+## Reading the packet
+
+The sweep capture time is the earliest submitted frame timestamp. An explicitly ended browser sweep records elapsed capture seconds. Older sweeps and sweeps without a completion retain a null duration. Scale, shelf run, room geometry, spine dimensions, identification and prices remain unknown until supported. Each unidentified observation adds one to the physical count and one to `excluded_from_totals`, the count of inventory lines excluded from all financial totals. A zero included subtotal is the sum of the available priced lines. The review queue names each unidentified book and preserves the caller's reason.
+
+## Verification
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+```
+
+The browser tests use installed desktop Google Chrome, Playwright, synthetic camera/microphone input and isolated storage. The simulated provider tests require no key. To repeat the browser run on port 8000, stop the development server, set `$env:CAPTURE_TEST_PORT = '8000'`, then run `.venv\Scripts\python.exe -m unittest discover -s tests -p test_browser_capture.py -v`. By default tests use an available port. The M2 restart test runs two Uvicorn processes against the same temporary directory. Application startup loads no fixtures.
+
+## Provenance
+
+The upstream reference informed the FastAPI and evidence download design. M3 adapts its PCM playback scheduling, cancellation of queued sources and treatment of interrupted provider messages. The new microphone worklet sends mono 16 kHz PCM. The server bridges Gemini Live through the Google Gen AI SDK and returns 24 kHz audio. The capture screen uses plain JavaScript served by FastAPI. The M2 implementation uses Pydantic, SQLite, Pillow, Uvicorn and multipart uploads. Codex assisted with implementation and tests. The reference's policy workflow, sketches and avatar are outside this stage. [Pinned reference](https://github.com/Shubhamsaboo/awesome-llm-apps/tree/6927eee5c8d460b17bf44c05915d15ca9bd94098/voice_ai_agents/insurance_claim_live_agent_team) · [Reference license](third_party/reference-LICENSE) · [Gemini Live audio and interruption protocol](https://ai.google.dev/gemini-api/docs/live-guide)
+## Live book detection
+
+Each acknowledged frame starts a separate analysis request. The browser serializes those requests while capture and voice continue independently. On the same screen, the latest completed result shows boxes, a frame-local count and a link to the original. The CPU detector runs locally and requires no provider key. Its ONNX weights are downloaded once during setup (tested SHA-256 `a77dd863933f184a19e84361c64b788228a7c7dacc2c78939239a96ad3efca3b`).
+
+Replay a saved frame with `POST /api/sweeps/{sweep_id}/analysis/{frame_id}`. SQLite stores one provisional result per frame, including its capture timestamp, frame ID, original-image pixel coordinates (left, top, right, bottom), detector confidence and processing time. A failed analysis returns HTTP 503 and can be retried. The M2 packet continues to count explicit inventory observations only. Adjacent frames may show the same physical copy.
+
+The detector uses pretrained YOLOv10n, the COCO book class, a 0.25 score threshold and a 640-pixel letterboxed input. It does not read spines. On a six-volume desk benchmark it missed every book. [ONNX weights and AGPL-3.0 license](https://huggingface.co/onnx-community/yolov10n) · [Original model](https://github.com/THU-MIG/yolov10)

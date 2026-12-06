@@ -1,0 +1,85 @@
+{
+  "sweep": {
+    "id": "ad5ce598-0e62-4e4a-b288-a1767943f58a",
+    "country": "IN",
+    "currency": "INR",
+    "device": null,
+    "data_kind": "fixture",
+    "captured_at": "2026-01-02T07:00:00Z",
+    "duration_s": null
+  },
+  "room": {
+    "length_m": null,
+    "width_m": null,
+    "height_m": null,
+    "floor_area_m2": null,
+    "wall_area_m2": null,
+    "shelved_wall_area_m2": null,
+    "scale_method": null,
+    "confidence": null
+  },
+  "books": [
+    {
+      "id": "34d9c9e6-0561-4759-8715-4d24d2a568f8",
+      "shelf": null,
+      "position": null,
+      "frame_ref": "frames/a95758f1-c19b-49a1-8e9a-884014adab51.png",
+      "status": "unidentified",
+      "title": null,
+      "author": null,
+      "publisher": null,
+      "edition": null,
+      "isbn": null,
+      "spine_height_cm": null,
+      "spine_thickness_cm": null,
+      "id_confidence": null,
+      "replacement_cost": {
+        "currency": null,
+        "source": null,
+        "url": null,
+        "retrieved_at": null,
+        "converted": null,
+        "condition_assumed": null,
+        "amount": null
+      },
+      "used_value": {
+        "currency": null,
+        "source": null,
+        "url": null,
+        "retrieved_at": null,
+        "converted": null,
+        "condition_assumed": null,
+        "amount": null
+      }
+    }
+  ],
+  "items": [],
+  "totals": {
+    "book_count": 1,
+    "books_identified": 0,
+    "books_unidentified": 1,
+    "shelf_run_m": null,
+    "books_replacement_cost": 0.0,
+    "books_used_value": 0.0,
+    "items_replacement_cost_low": 0.0,
+    "items_replacement_cost_high": 0.0,
+    "excluded_from_totals": 1
+  },
+  "review_queue": [
+    {
+      "ref_id": "34d9c9e6-0561-4759-8715-4d24d2a568f8",
+      "reason": "Spine lettering is unreadable; identity, dimensions and prices have no supporting evidence."
+    }
+  ],
+  "frames": [
+    {
+      "id": "a95758f1-c19b-49a1-8e9a-884014adab51",
+      "frame_ref": "frames/a95758f1-c19b-49a1-8e9a-884014adab51.png",
+      "captured_at": "2026-01-02T07:00:00Z",
+      "media_type": "image/png",
+      "width_px": 960,
+      "height_px": 540,
+      "sha256": "64a9f737379fb5fe34733f1352e1b58199ea3ec8770c713bd623b8592aac2478"
+    }
+  ]
+}

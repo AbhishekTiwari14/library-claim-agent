@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Library sweep</title>
+  <link rel="stylesheet" href="/static/sweep.css">
+  <script type="module" src="/static/sweep.js"></script>
+</head>
+<body>
+<main>
+  <h1>Library sweep</h1>
+  <form id="controls">
+    <label>Country code<input id="country" value="IN" pattern="[A-Z]{2}" maxlength="2" required></label>
+    <label>Currency<input id="currency" value="INR" pattern="[A-Z]{3}" maxlength="3" required></label>
+    <button id="start">Start sweep</button>
+    <button id="end" type="button" hidden>End sweep</button>
+  </form>
+  <figure><video id="preview" autoplay muted playsinline aria-label="Live camera preview"></video></figure>
+  <p id="capture" role="status">Confirm your country and currency to start.</p>
+  <p id="voice-status" role="status"></p>
+  <section aria-labelledby="evidence-heading">
+    <h2 id="evidence-heading">Evidence frames</h2>
+    <p id="upload" role="status">No frames captured.</p>
+    <button id="retry" type="button" hidden>Retry upload</button>
+    <ul id="frames"></ul>
+  </section>
+  <a id="packet" hidden>Open sweep packet</a>
+  <section aria-label="Provisional book detections">
+    <h2>Provisional book detections</h2>
+    <p id="analysis-status" role="status"></p>
+    <div id="analysis-result"></div>
+  </section>
+</main>
+</body>
+</html>

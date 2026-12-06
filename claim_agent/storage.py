@@ -1,0 +1,220 @@
+import hashlib
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import HTTPException
+
+from .models import (
+    Book,
+    BookObservation,
+    CaptureEnd,
+    Frame,
+    Packet,
+    Review,
+    Room,
+    Sweep,
+    SweepInput,
+)
+from .packet import calculate_totals
+
+
+class Storage:
+    def __init__(self, root: Path):
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self.connection() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS sweeps (
+                    id TEXT PRIMARY KEY, country TEXT NOT NULL, currency TEXT NOT NULL,
+                    device TEXT, data_kind TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS frames (
+                    id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL REFERENCES sweeps(id),
+                    frame_ref TEXT NOT NULL, captured_at TEXT NOT NULL, media_type TEXT NOT NULL,
+                    width_px INTEGER NOT NULL, height_px INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                    UNIQUE(sweep_id, frame_ref)
+                );
+                CREATE TABLE IF NOT EXISTS books (
+                    id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL, frame_ref TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status = 'unidentified'), review_reason TEXT NOT NULL,
+                    FOREIGN KEY(sweep_id, frame_ref) REFERENCES frames(sweep_id, frame_ref)
+                );
+                CREATE TABLE IF NOT EXISTS frame_analysis (
+                    frame_id TEXT PRIMARY KEY REFERENCES frames(id), result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS capture_ends (
+                    sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id),
+                    ended_at TEXT NOT NULL, duration_s REAL NOT NULL
+                );
+            """)
+
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.root / "claims.sqlite3")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+
+    @staticmethod
+    def sweep_row(db: sqlite3.Connection, sweep_id: UUID) -> sqlite3.Row:
+        row = db.execute(
+            "SELECT * FROM sweeps WHERE id = ?", (str(sweep_id),)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Sweep not found.")
+        return row
+
+    def create_sweep(self, sweep: SweepInput) -> SweepInput:
+        with self.connection(write=True) as db:
+            row = db.execute(
+                "SELECT * FROM sweeps WHERE id = ?", (str(sweep.id),)
+            ).fetchone()
+            if row is None:
+                db.execute(
+                    "INSERT INTO sweeps (id, country, currency, device, data_kind) "
+                    "VALUES (:id, :country, :currency, :device, :data_kind)",
+                    sweep.model_dump(mode="json"),
+                )
+            elif SweepInput.model_validate(dict(row)) != sweep:
+                raise HTTPException(409, "Sweep ID already has different metadata.")
+        return sweep
+
+    def save_frame(self, sweep_id: UUID, frame: Frame, data: bytes) -> Frame:
+        with self.connection(write=True) as db:
+            self.sweep_row(db, sweep_id)
+            existing = db.execute(
+                "SELECT * FROM frames WHERE id = ?", (str(frame.id),)
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["sweep_id"] != str(sweep_id)
+                    or Frame(**dict(existing)) != frame
+                ):
+                    raise HTTPException(
+                        409, "Frame ID already refers to different evidence."
+                    )
+                self.evidence_bytes(sweep_id, frame)
+                return frame
+            self.require_open(db, sweep_id)
+            db.execute(
+                "INSERT INTO frames (id, sweep_id, frame_ref, captured_at, media_type, width_px, height_px, sha256) "
+                "VALUES (:id, :sweep_id, :frame_ref, :captured_at, :media_type, :width_px, :height_px, :sha256)",
+                {
+                    **frame.model_dump(mode="json"),
+                    "sweep_id": str(sweep_id),
+                    "captured_at": frame.captured_at.isoformat(timespec="microseconds"),
+                },
+            )
+            # Readers can see this immutable file only after the metadata transaction commits.
+            path = self.root / str(sweep_id) / frame.frame_ref
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+        return frame
+
+    @staticmethod
+    def require_open(db: sqlite3.Connection, sweep_id: UUID) -> None:
+        if db.execute(
+            "SELECT 1 FROM capture_ends WHERE sweep_id = ?", (str(sweep_id),)
+        ).fetchone():
+            raise HTTPException(409, "Capture has ended for this sweep.")
+
+    def complete_capture(self, sweep_id: UUID, end: CaptureEnd) -> CaptureEnd:
+        with self.connection(write=True) as db:
+            self.sweep_row(db, sweep_id)
+            db.execute(
+                "INSERT INTO capture_ends VALUES (?, ?, ?) ON CONFLICT(sweep_id) DO NOTHING",
+                (str(sweep_id), end.ended_at.isoformat(), end.duration_s),
+            )
+            row = db.execute(
+                "SELECT ended_at, duration_s FROM capture_ends WHERE sweep_id = ?",
+                (str(sweep_id),),
+            ).fetchone()
+        return CaptureEnd(**dict(row))
+
+    @staticmethod
+    def find_frame(db: sqlite3.Connection, sweep_id: UUID, frame_ref: str) -> Frame:
+        row = db.execute(
+            "SELECT * FROM frames WHERE sweep_id = ? AND frame_ref = ?",
+            (str(sweep_id), frame_ref),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Frame not found in this sweep.")
+        return Frame(**dict(row))
+
+    def evidence_bytes(self, sweep_id: UUID, frame: Frame) -> bytes:
+        try:
+            data = (self.root / str(sweep_id) / frame.frame_ref).read_bytes()
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                409, f"Saved evidence is missing: {frame.frame_ref}"
+            ) from exc
+        if hashlib.sha256(data).hexdigest() != frame.sha256:
+            raise HTTPException(409, f"Saved evidence has changed: {frame.frame_ref}")
+        return data
+
+    def add_book(self, sweep_id: UUID, observation: BookObservation) -> BookObservation:
+        with self.connection(write=True) as db:
+            frame = self.find_frame(db, sweep_id, observation.frame_ref)
+            self.evidence_bytes(sweep_id, frame)
+            values = {**observation.model_dump(mode="json"), "sweep_id": str(sweep_id)}
+            existing = db.execute(
+                "SELECT * FROM books WHERE id = ?", (str(observation.id),)
+            ).fetchone()
+            if existing is None:
+                db.execute(
+                    "INSERT INTO books (id, sweep_id, frame_ref, status, review_reason) "
+                    "VALUES (:id, :sweep_id, :frame_ref, :status, :review_reason)",
+                    values,
+                )
+            elif dict(existing) != values:
+                raise HTTPException(
+                    409, "Observation ID already has different content."
+                )
+        return observation
+
+    def packet(self, sweep_id: UUID) -> Packet:
+        key = (str(sweep_id),)
+        with self.connection() as db:
+            sweep = self.sweep_row(db, sweep_id)
+            end = db.execute(
+                "SELECT duration_s FROM capture_ends WHERE sweep_id = ?", key
+            ).fetchone()
+            frames = [
+                Frame(**dict(row))
+                for row in db.execute(
+                    "SELECT * FROM frames WHERE sweep_id = ? ORDER BY captured_at, id",
+                    key,
+                )
+            ]
+            rows = db.execute(
+                "SELECT * FROM books WHERE sweep_id = ? ORDER BY rowid", key
+            ).fetchall()
+        books = [
+            Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
+            for row in rows
+        ]
+        reviews = [
+            Review(ref_id=row["id"], reason=row["review_reason"]) for row in rows
+        ]
+        return Packet(
+            sweep=Sweep(
+                **dict(sweep),
+                captured_at=frames[0].captured_at if frames else None,
+                duration_s=end["duration_s"] if end else None,
+            ),
+            frames=frames,
+            room=Room(),
+            books=books,
+            items=[],
+            review_queue=reviews,
+            totals=calculate_totals(books, []),
+        )

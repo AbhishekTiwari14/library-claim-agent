@@ -1,0 +1,17 @@
+:root { color-scheme: light; font-family: "Inter", "Segoe UI", sans-serif; color: #1e3534; background: #f4f5f0; }
+body { margin: 0; }
+main { max-width: 46rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+h1 { font-family: Georgia, serif; font-size: clamp(2.3rem, 6vw, 3.6rem); font-weight: 500; margin: 0 0 1.3rem; }
+form { display: flex; align-items: end; flex-wrap: wrap; gap: .8rem; }
+label { display: grid; gap: .3rem; font-weight: 600; font-size: .95rem; }
+input, button { box-sizing: border-box; min-height: 2.8rem; border: 1px solid #71817b; border-radius: .4rem; font: inherit; padding: .5rem .8rem; }
+input { width: 6.5rem; background: white; color: inherit; }
+button { background: #225747; color: white; font-weight: 600; cursor: pointer; }
+button:disabled { opacity: .65; cursor: default; }
+figure { background: #192424; margin: 1.25rem 0 .8rem; border-radius: .65rem; overflow: hidden; }
+video { display: block; width: 100%; height: min(43vh, 29rem); object-fit: contain; }
+p, li { line-height: 1.5; }
+section { border-top: 1px solid #bac5bc; margin-top: 1.2rem; }
+h2 { font-size: 1.15rem; }
+a { color: #185543; text-underline-offset: .15em; }
+:focus-visible { outline: 3px solid #b16c2b; outline-offset: 2px; }
