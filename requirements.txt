@@ -7,3 +7,4 @@ google-genai==3.7.0
 websockets==15.0.1
 onnxruntime==1.32.0
 numpy==2.5.5
+opencv-python-headless==4.13.0.92

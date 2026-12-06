@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -13,7 +14,9 @@ from .models import (
     BookObservation,
     CaptureEnd,
     Frame,
+    FrameBookBox,
     Packet,
+    Reconciliation,
     Review,
     Room,
     Sweep,
@@ -49,6 +52,9 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS capture_ends (
                     sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id),
                     ended_at TEXT NOT NULL, duration_s REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reconciliations (
+                    sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id), result TEXT NOT NULL
                 );
             """)
 
@@ -164,6 +170,8 @@ class Storage:
     def add_book(self, sweep_id: UUID, observation: BookObservation) -> BookObservation:
         with self.connection(write=True) as db:
             frame = self.find_frame(db, sweep_id, observation.frame_ref)
+            if self.reconciliation(db, sweep_id) is not None:
+                raise HTTPException(409, "This sweep already has reconciled inventory.")
             self.evidence_bytes(sweep_id, frame)
             values = {**observation.model_dump(mode="json"), "sweep_id": str(sweep_id)}
             existing = db.execute(
@@ -180,6 +188,67 @@ class Storage:
                     409, "Observation ID already has different content."
                 )
         return observation
+
+    @staticmethod
+    def reconciliation(db: sqlite3.Connection, sweep_id: UUID) -> Reconciliation | None:
+        row = db.execute(
+            "SELECT result FROM reconciliations WHERE sweep_id = ?", (str(sweep_id),)
+        ).fetchone()
+        return Reconciliation.model_validate_json(row["result"]) if row else None
+
+    def reconciliation_inputs(
+        self, sweep_id: UUID
+    ) -> Reconciliation | list[tuple[Frame, list[FrameBookBox]]]:
+        key = (str(sweep_id),)
+        with self.connection() as db:
+            self.sweep_row(db, sweep_id)
+            existing = self.reconciliation(db, sweep_id)
+            if existing is not None:
+                return existing
+            if not db.execute(
+                "SELECT 1 FROM capture_ends WHERE sweep_id = ?", key
+            ).fetchone():
+                raise HTTPException(409, "End the sweep before reconciling books.")
+            rows = db.execute(
+                "SELECT frames.*, frame_analysis.result FROM frames "
+                "LEFT JOIN frame_analysis ON frames.id = frame_analysis.frame_id "
+                "WHERE sweep_id = ? ORDER BY captured_at, frames.id",
+                key,
+            ).fetchall()
+        if any(row["result"] is None for row in rows):
+            raise HTTPException(
+                409, "Analyze all saved frames before reconciling books."
+            )
+        return [
+            (
+                Frame(**dict(row)),
+                [
+                    FrameBookBox(
+                        frame_ref=row["frame_ref"], bbox_xyxy=book["bbox_xyxy"]
+                    )
+                    for book in json.loads(row["result"])["books"]
+                ],
+            )
+            for row in rows
+        ]
+
+    def publish_reconciliation(
+        self, sweep_id: UUID, inventory: Reconciliation
+    ) -> Reconciliation:
+        key = (str(sweep_id),)
+        with self.connection(write=True) as db:
+            existing = self.reconciliation(db, sweep_id)
+            if existing is not None:
+                return existing
+            if db.execute("SELECT 1 FROM books WHERE sweep_id = ?", key).fetchone():
+                raise HTTPException(
+                    409, "This sweep already has manually entered books."
+                )
+            db.execute(
+                "INSERT INTO reconciliations VALUES (?, ?)",
+                (*key, inventory.model_dump_json()),
+            )
+        return inventory
 
     def packet(self, sweep_id: UUID) -> Packet:
         key = (str(sweep_id),)
@@ -198,6 +267,7 @@ class Storage:
             rows = db.execute(
                 "SELECT * FROM books WHERE sweep_id = ? ORDER BY rowid", key
             ).fetchall()
+            reconciled = self.reconciliation(db, sweep_id)
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows
@@ -205,6 +275,8 @@ class Storage:
         reviews = [
             Review(ref_id=row["id"], reason=row["review_reason"]) for row in rows
         ]
+        if reconciled is not None:
+            books, reviews = reconciled.books, reconciled.review_queue
         return Packet(
             sweep=Sweep(
                 **dict(sweep),

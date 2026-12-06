@@ -85,6 +85,14 @@ For M2, `excluded_from_totals` counts inventory lines with no included valuation
 FastAPI serves a small HTML/JavaScript screen, the M2 HTTP API and a sweep-scoped voice WebSocket on one origin. This allows one USB port forward and requires no frontend build. Full-size JPEG evidence goes directly to M2. The server's acknowledgement supplies the displayed dimensions and relative frame link. A failed upload retains the original bytes, timestamp and UUID for retry. Capture completion is stored separately so earlier M2 sweeps retain their unknown durations.
 
 The live guide uses the reference's Gemini Live provider and interruption pattern. The browser streams mono 16 kHz PCM over a separate WebSocket. The server holds the provider key. When the provider reports interruption, the browser stops scheduled 24 kHz sources and resets the playback clock. Evidence images stay local to the capture service in this block. Provider choice is provisional pending an audible Android conversation.
+The Gemini Developer API connection explicitly selects v1beta for Live. The installed SDK's default v1 route returned HTTP 404 in the Windows probe. The documented v1beta route completed setup and returned greeting audio with the same key and model.
+
 ## D-013 — Frame-local book proposals
 
 The browser submits the acknowledged M2 frame ID to a separate detection request. Local CPU YOLOv10n inference runs outside SQLite transactions and the camera/voice loops. SQLite retains one successful analysis per frame ID. The result contains pixel boxes and confidence under shared frame evidence. These proposals remain outside claim lines. The model is a desk baseline pending whole-room evaluation.
+
+## D-014 — Explicit reconciliation after capture
+
+An ended sweep with a cached analysis for each frame can publish one reconciliation snapshot through the API. SQLite saves the snapshot atomically. A sweep uses either this snapshot or the existing manual book entry path so the same evidence cannot contribute two kinds of inventory lines. A linked line retains its original frame and all admitted source boxes. Ambiguous proposals carry their own evidence in the review queue and contribute zero books.
+
+The matcher first checks translation and then uses mutual SIFT matches and a RANSAC affine fit for shelf views that differ in scale or viewpoint. A unique spatial match also needs local feature support on this fallback. New lines need inlier features within their own boxes. Unverified links stay in review. Reconciliation happens after capture, and the browser calls it before making the export available.

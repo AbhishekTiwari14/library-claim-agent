@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import httpx2
 from playwright.sync_api import Browser, Route, expect, sync_playwright
@@ -105,13 +106,10 @@ class BrowserCaptureTest(unittest.TestCase):
         page = self.page
 
         def result(route):
-            frame_id = route.request.url.split("/")[-1]
-            route.fulfill(
-                json={
-                    "frame": {"frame_ref": "frames/" + frame_id + ".jpg"},
-                    "books": [{"bbox_xyxy": [5, 5, 45, 120]}],
-                }
-            )
+            response = route.fetch()
+            data = response.json()
+            data["books"] = [{"bbox_xyxy": [5, 5, 45, 120]}]
+            route.fulfill(response=response, json=data)
 
         waiting: list[Route] = []
         page.route("**/analysis/*", lambda route: waiting.append(route))
@@ -130,7 +128,20 @@ class BrowserCaptureTest(unittest.TestCase):
             self.api.get(link.split("/frames/")[0] + "/packet").json()["books"], []
         )
         page.get_by_role("button", name="End sweep").click()
+        expect(page.locator("#capture")).to_have_text("Reconciling saved frames…")
+        expect(page.get_by_role("link", name="Download claim packet")).to_be_hidden()
+        waiting[1].continue_()
         expect(page.locator("#capture")).to_have_text("Sweep ended.")
+        download = page.get_by_role("link", name="Download claim packet")
+        with page.expect_download() as event:
+            download.click()
+        with ZipFile(event.value.path()) as archive:
+            exported = json.loads(archive.read("claim_packet.json"))
+            self.assertEqual(exported["totals"]["book_count"], 0)
+            self.assertEqual(len(exported["frames"]), 2)
+            self.assertTrue(
+                all(f["frame_ref"] in archive.namelist() for f in exported["frames"])
+            )
 
     def test_microphone_stream_and_queued_playback_interruption(self):
         page = self.page
@@ -167,7 +178,8 @@ class BrowserCaptureTest(unittest.TestCase):
         page.wait_for_function("startedAudio === 2")
         sockets[0].send('{"type":"interrupted"}')
         page.wait_for_function("stoppedAudio === 2")
-        sockets[0].send(bytes(48000))
+        # Leave audio queued through the frame check and the click on End sweep.
+        sockets[0].send(bytes(480000))
         page.wait_for_function("startedAudio === 3")
         expect(page.locator("#frames a")).to_have_count(1)
         page.get_by_role("button", name="End sweep").click()

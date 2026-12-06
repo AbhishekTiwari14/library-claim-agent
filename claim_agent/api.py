@@ -16,8 +16,16 @@ from pydantic import AwareDatetime
 from starlette.background import BackgroundTask
 
 from .detection import FrameAnalysis
-from .models import BookObservation, CaptureEnd, Frame, Packet, SweepInput
+from .models import (
+    BookObservation,
+    CaptureEnd,
+    Frame,
+    Packet,
+    Reconciliation,
+    SweepInput,
+)
 from .packet import report_html
+from .reconciliation import reconcile_sweep
 from .storage import Storage
 from .voice import voice_connection
 
@@ -34,6 +42,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post(base + "/analysis/{frame_id}")
     def analyze_frame(sweep_id: UUID, frame_id: UUID) -> dict:
         return analysis.analyze(sweep_id, frame_id)
+
+    @app.post(base + "/reconcile")
+    def reconcile(sweep_id: UUID) -> Reconciliation:
+        return reconcile_sweep(store, sweep_id)
 
     assets = Path(__file__).with_name("static")
     app.mount("/static", StaticFiles(directory=assets), name="static")

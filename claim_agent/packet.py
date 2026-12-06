@@ -45,7 +45,14 @@ def report_html(packet_json: str) -> str:
         for b in packet.books
     )
     reviews = "".join(
-        f"<li>{r.ref_id} — {escape(r.reason)}</li>" for r in packet.review_queue
+        f"<li>{r.ref_id} — {escape(r.reason)}"
+        + (
+            f' <a href="{escape(r.evidence.frame_ref)}">Open frame</a>'
+            if r.evidence
+            else ""
+        )
+        + "</li>"
+        for r in packet.review_queue
     )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Library claim packet</title></head>

@@ -1,7 +1,102 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** M2 and the first M3 capture block have automated coverage. M3/M4 now displays provisional per-frame book proposals. Detector accuracy, credentialed voice and physical Android testing remain open.
+**Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. M3/M4 displays provisional book proposals and supports explicit post-capture reconciliation for aligned frames. Whole-room detector accuracy and reconciliation across viewpoint changes remain open.
+
+## Cross-frame reconciliation
+
+The feature-alignment follow-up used the frozen wide/close Android pair before enabling new associations. The warped overlay aligned shelf lettering and showed some cover parallax. The accepted shelf-region affine fit had 40 inliers from 80 mutual SIFT matches. The projected wide top box had IoU 0.620 with the close top box and 0.018 with the bottom box. Eleven local top-cover matches supported the link and 39 inliers supported the distinct bottom box. The matcher still holds uncertain links for review. [Inspected alignment overlay](data/android-alignment/verified-wide-to-close.jpg)
+
+The full 15-frame replay reproduced all 13 detector boxes and confidences exactly. Two distinct physical books were detected, and the reconciled packet held two correct lines and zero duplicate lines. The top book retained its wide evidence and linked a second wide view. The bottom book used close frame `ba837d0e-be44-483a-a466-cd352dcf9ca1` with box `[41, 870, 1047, 1052]` and linked two subsequent views. Four observations were held for ambiguous links and four for unverified overlap. The three middle volumes remain detector misses. Reconciliation took 8,953.13 ms. [Previous replay](data/android-reconciliation/translation-only.json) · [Feature-aligned replay](data/android-reconciliation/replay.json)
+
+Before this change, End sweep only ended capture and exposed the packet JSON. It now waits for analysis, resumes any missing analysis and reconciles before showing the JSON and ZIP links. The Chrome integration check used the byte-identical wide and close originals as browser upload fixtures. It clicked End sweep and downloaded an actual ZIP with one top line linked across both frames and one bottom line linked to the close frame. The images in the ZIP matched the originals. [Browser-exported ZIP](data/android-alignment/browser-reconciled-pair.zip)
+
+Commands for the alignment and browser checks:
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe opencv-python-headless==4.13.0.92
+.venv\Scripts\python.exe data\inspect_android_alignment.py
+.venv\Scripts\python.exe data\replay_android_reconciliation.py
+.venv\Scripts\python.exe data\check_browser_reconciliation.py
+node --check claim_agent/static/sweep.js
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+All 21 tests passed in 42.411 seconds, including the scaled-feature fixture and the browser download check. Ruff lint and formatting, mypy and the JavaScript syntax check passed.
+
+### Translation-only baseline
+
+The API now supports an explicit post-capture `POST /api/sweeps/{sweep_id}/reconcile` after all saved frames have detector results. The matcher checks grayscale frame alignment under translation, then uses one-to-one spatial overlap. A unique IoU of at least 0.50 can link a box to an existing line. Competing boxes or unverifiable overlap go to review with their source frame and box. Inventory lines retain their primary evidence and linked observations. Repeated uploads, frame analyses and reconciliation reuse saved results.
+
+The three synthetic application tests passed. One shifted repeat counted once, two adjacent copies with the same synthetic title counted twice, and a box spanning both copies entered review without raising the count. The fixture export reopened after moving the extracted directory. Attached images decoded and matched the submitted bytes. Titles and dimensions were null and every price field was null. [Synthetic fixture report](data/reconciled-fixture-export/report.html) · [Fixture packet ZIP](data/reconciled-fixture-export/claim-packet.zip)
+
+The Android replay used all 15 original frames from sweep `eb15ab6e-b856-4c77-a059-eaf579673c0b`, in timestamp order and in separate storage. The real YOLOv10n detector at 0.25 produced 13 boxes in seven frames. The frozen wide and close scores still matched the top book and, in the close view, the bottom book. Manual inspection across all seven detection-positive frames found top-cover and bottom-book proposals, with one near-identical top-box duplicate and some boxes extending over neighboring spines. The three middle books never received individual boxes. These are detector misses.
+
+Reconciliation retained the first top-book line. Alignment rejected all six later detection-positive frames, so 12 boxes went to review, including seven top-cover proposals and five bottom-book proposals. The bottom book was detected but withheld by reconciliation. The output count was 1 of 5, with no duplicate inventory lines or false merges in this replay. Reconciliation took 374.70 ms including saved-evidence loading and persistence. Replaying a detection-positive frame preserved the count. The original sweep and live detector were left as they were. [Replay details](data/android-reconciliation/replay.json) · [Detection-positive frames](data/android-reconciliation/positive-frame-review.jpg)
+
+PowerShell commands used for the fixture, real replay and export:
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_reconciliation.py -v
+.venv\Scripts\python.exe data\replay_android_reconciliation.py
+.venv\Scripts\python.exe data\export_reconciled_fixture.py
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+git diff --check
+```
+
+The full suite passed all 20 tests in 59.345 seconds, including three focused reconciliation tests and three browser tests. Ruff lint and formatting, mypy and the Git whitespace check passed.
+
+The next reconciliation check should address viewpoint and scale changes on evidence-linked proposals. The specialist remains offline.
+
+## Android voice, capture and detector benchmark
+
+The user confirmed the bench check passed on OnePlus Nord CE5 (CPH2717), sweep `eb15ab6e-b856-4c77-a059-eaf579673c0b`. The greeting played, interruption cut it off, the next reply answered the question, and both evidence links checked by the user opened.
+
+The wide and close benchmark frames show the same five stacked books. Both originals are 1080 × 1920. Evidence requests returned HTTP 200 and matched the original bytes and the packet's SHA-256. One manual box per visible book was frozen before inference in [manual.json](data/eb15ab6e-b856-4c77-a059-eaf579673c0b/benchmark/manual.json). Boxes use original image pixels and follow the stack from top to bottom. The first box includes the visible top cover.
+
+| View | Frame ID | Matched | Missed | Extra | Median CPU time |
+|---|---|---:|---:|---:|---:|
+| Wide | `9e21cb29-8275-485f-90f3-57f1b569d922` | 1 | 4 | 0 | 196.12 ms |
+| Close | `ba837d0e-be44-483a-a466-cd352dcf9ca1` | 2 | 3 | 0 | 180.01 ms |
+
+Ran `.venv\Scripts\python.exe data\benchmark_android_books.py` offline with the current YOLOv10n COCO detector, 640 × 640 input and confidence 0.25. The scorer assigned each prediction to at most one manual box at IoU ≥ 0.50 in descending confidence order. The top book matched in both views and the bottom book matched in the close view. Some boxes overlapped neighboring books. Timings are medians of three warm runs per image. [Scores and timings](data/eb15ab6e-b856-4c77-a059-eaf579673c0b/benchmark/baseline.json) · [Wide overlay](data/eb15ab6e-b856-4c77-a059-eaf579673c0b/benchmark/9e21cb29-8275-485f-90f3-57f1b569d922-baseline.jpg) · [Close overlay](data/eb15ab6e-b856-4c77-a059-eaf579673c0b/benchmark/ba837d0e-be44-483a-a466-cd352dcf9ca1-baseline.jpg)
+
+The sweep packet still has zero books and zero book valuation. Annotations, scores and images stay in ignored local storage. Whole-room ground truth and reconciliation remain open.
+
+The offline .25 versus .05 comparison on the two desk and two Android frames recovered eight additional matches at .05. The desk stack still had six misses and the Android close frame had three extras, all overlapping books that already had matched detections. The close frame returned seven boxes for five physical books. Keep .25 for live capture. The proposed next comparison uses overlapping full-width crops at .25 to retain context for horizontal books while increasing their pixel size at model input. [Scores, overlays and crop comparison plan](data/book-threshold-benchmark/README.md)
+
+The follow-up crop comparison at .25 recovered two more matches in each Android frame. The wide view went from 1/5 to 3/5 and the close view from 2/5 to 4/5. Fixed IoU 0.60 suppression removed one duplicate per view and preserved all matches. The first crop cut through the top book in the close view, and the second crop contained and detected it in full. The desk stack remained at 0/6. Crop plus merge time was 1,563.35 ms wide and 1,146.35 ms close, roughly 6.0× and 4.8× the respective whole-frame times. Keep this result offline pending broader evidence. [Crop scores, overlay inspection and timings](data/book-crop-benchmark/README.md)
+
+A fresh mixed-shelf development scene held 34 upright and four stacked books, annotated and frozen before inference. Whole-frame YOLOv10n matched 12 upright and zero stacked books, with one upright extra. The pretrained YOLOv8 spine specialist matched 31 upright and all four stacked books, with 18 upright extras. Every specialist extra overlapped an already-matched upright book most closely. Warm CPU medians were 159.49 ms and 227.89 ms, respectively, at zero API cost. The specialist remains offline because it returned 49 upright boxes for 34 books. The scene and overlays are separate from the whole-room evaluation. [Fresh benchmark and multi-book overlays](data/mixed-shelf-benchmark/README.md)
+
+## Gemini Live handshake
+
+The Windows voice client passed on port 8000 after starting Uvicorn with the replacement GOOGLE_API_KEY loaded from the workspace .env. The port was vacant before startup. The route delivered ready and greeting PCM, and the server logged one single-slash /ws/ outbound request, zero retries and zero voice failures. Uvicorn was left listening on 127.0.0.1:8000 (PID 11872) with normal project storage for the Android USB-forwarded check at http://localhost:8000/.
+
+On 7 December a Windows client reached the already-running Uvicorn route on port 8000. It received the availability event followed by an error before ready, with no greeting PCM. That process's shell and outbound request were not available for instrumentation. A separate instrumented loopback Uvicorn process on port 8011 used the workspace configuration, observed the actual /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent request path inside the server, and returned greeting PCM before and after the retry change.
+
+The app retries InvalidMessage once during Gemini connection/setup, with a 15-second limit per attempt. Seven focused API tests passed, including first rejection followed by a greeting and two rejections followed by a successful upload and byte-identical retrieval. A Chrome browser fixture used the real Uvicorn voice route with two injected HTTP/1.0 400 responses and synthetic media. The microphone path reached the terminal voice error, the camera track stayed live, two frames were acknowledged, and ending the sweep returned HTTP 200. The diagnostic launch command is `.venv\Scripts\python.exe data\check_uvicorn_voice.py serve --port 8011` in the PowerShell window with the key. A second window can run `.venv\Scripts\python.exe data\check_uvicorn_voice.py check --port 8011`. The harness isolates fixture storage and omits credential and raw response fields.
+
+The focused browser interruption test still timed out at the five-second Voice connected assertion in both runs, including the retry outside the sandbox. The capture screen was still waiting for the synthetic camera to start. The first run also hit a Windows test-server log cleanup error. Browser interruption remains unverified in these runs.
+
+Applied the python-genai #3426 workaround in the app's Live HttpOptions. The Gemini Developer API base URL has no trailing slash and the API version remains v1beta. Three sequential runs of `.venv\Scripts\python.exe data\compare_gemini_live.py --dotenv --app-only` observed a single-slash /ws/ path at the WebSocket transport, completed app session setup and received greeting PCM. These tests used a synthetic greeting and did not exercise Android. [Upstream workaround](https://github.com/googleapis/python-genai/issues/3426)
+
+After an Android-triggered outbound HTTP/1.0 400, two Windows comparisons ran the app's open_session and the standalone probe back to back in one Python process from PowerShell. Both paths completed setup and received PCM in both pairs. The effective endpoint, API version, API-key authentication, credential value and transport matched. The SDK sent the same double-slash path in both cases. The comparison used the workspace configuration and did not reproduce the intermittent 400, so it did not require a second-network run. The local command is `.venv\Scripts\python.exe data\compare_gemini_live.py --dotenv`. Omit the flag to use the environment already set in Uvicorn's PowerShell.
+
+The app and local probe now share the sanitized parser diagnostic in `claim_agent/live_diagnostics.py`. A synthetic HTTP/1.0 503 upgrade response verified the warning through the sweep voice route, including parser line, fixed reason, protocol and status, with request and response details omitted. Restart Uvicorn in the PowerShell window that already has the key and run one Android sweep to capture the device-triggered result.
+
+The user later reproduced three failures at websockets/http11.py:250, where the HTTP response status line must specify HTTP/1.1. The local probe now reports an allowlisted rejected protocol and a three-digit status token when available. Six synthetic cases verified the classification and redaction while preserving parser rejection. One updated live run on the current Windows network completed setup and received PCM, so it yielded no rejected status line to classify. If the failure recurs, use the probe from Uvicorn's PowerShell to distinguish an HTTP error status from a protocol mismatch that needs network-path investigation.
+
+Follow-up to the intermittent Android-side report of InvalidMessage with a ValueError cause. Three sequential Windows runs of `.venv\Scripts\python.exe data\probe_gemini_live.py --dotenv --audio` each completed v1beta setup and received PCM for the synthetic greeting. The exact parser line for the reported failure remains unknown. The local probe now prints WebSocket parser locations and fixed descriptions for recognized websockets 15.0.1 checks. Synthetic responses verified that lines 248, 250 and 352 can each produce InvalidMessage with a ValueError cause and that the probe omits their contents. The evidence supports a diagnostic change only.
+
+The user reported HTTP 200 for Android frame upload and retrieval, followed by an accepted browser voice socket and an outbound voice failure logged as InvalidMessage. The original log captured only the exception type. The Windows probe used the local key and the application's session function. With google-genai 3.7.0, websockets 15.0.1 and model gemini-3.8-live, the SDK default route (v1) returned InvalidStatus, HTTP 404, with no cause or context. The original handset exception's cause remains unknown.
+
+Selecting v1beta on generativelanguage.googleapis.com completed provider setup. After pinning that version in the Live session config, the probe also received PCM for a synthetic greeting. The application logs exception class, immediate cause class and HTTP status when available. Restart Uvicorn from the configured PowerShell and retry Android playback, interruption and a reply to microphone input. [Provider WebSocket reference](https://aistudio.google.com/api-reference/live)
+
+Windows verification used the local probe (`.venv\Scripts\python.exe data\probe_gemini_live.py --dotenv --audio`). The final `.venv\Scripts\python.exe -m unittest discover -s tests -v` run passed 16 tests in 70.769 seconds. Earlier runs hit a playback timing assertion and one Windows test-server log cleanup error. The mock now sends a longer final audio chunk so the end-sweep assertion still has queued audio to stop. Ruff lint and formatting, mypy and the Git whitespace check passed.
 
 ## M3/M4 desk detection slice
 
@@ -38,12 +133,11 @@ Changed files include `claim_agent/detection.py`, `api.py`, `storage.py`, the ca
 - Tentative architecture and implementation sequence have been planned.
 - Preferred stretch goal: independent checker, only after core requirements work.
 - The authoritative DOCX links to the inspected upstream reference. The current Git workspace now contains an independently implemented M2 API, tests and a labelled synthetic export.
-- Provisional capture and markets agreed with the user are Android Chrome, India/INR, and US/USD for the same ten books. The exact phone, room and metric reference remain open. The hard cutoff is 48 hours from receipt. The receipt timestamp is unknown.
+- Capture was verified in Android Chrome on OnePlus Nord CE5 (CPH2717). The agreed pricing markets are India/INR and US/USD for the same ten books. The evaluation room and metric reference remain open. The hard cutoff is 48 hours from receipt. The receipt timestamp is unknown.
 - Ground truth has not yet been collected.
 
 ## Immediate next actions
-1. Run the capture screen on port 8000 using the [Windows and Android instructions](README.md#run-locally). On the phone, verify preview, frame detail and an audible interrupted conversation. A short bench check can happen before the evaluation room becomes available.
-2. When the room is available, confirm calibration options and collect ground truth before tuning.
+- When the evaluation room is available, confirm calibration options and collect ground truth before tuning.
 
 ## M3 capture and voice verification, 6 December 2026
 
@@ -63,7 +157,7 @@ The audio path uses a server-only Gemini key, PCM over a same-origin WebSocket a
 
 The initial dependency download was blocked by sandbox networking and succeeded with approved access. Initial lint and type checks found style and test-annotation issues, corrected before the final run. All browser tests used isolated, labelled fixture storage and synthetic media. The API, UI and voice WebSocket shared port 8000 in the browser checks.
 
-**Remaining handset test.** With a Gemini Live key set on Windows, forward phone port 8000 to PC 127.0.0.1:8000 and open http://localhost:8000/ in Android Chrome. Confirm rear-camera selection, focus and frame readability. Interrupt the audible greeting mid-sentence with a new question and listen for queued speech to stop and a relevant answer. Record perceived delay and whether camera frames continue. The automated checks do not measure acoustic echo, handset latency, model access or real speech understanding. Scene-aware guidance, OCR, inventory corrections, pricing and geometry remain deferred.
+**Handset follow-up.** The later Android run passed greeting, interruption, reply and evidence retrieval as recorded above. Acoustic echo, handset latency, scene-aware guidance, OCR, inventory corrections, pricing and geometry remain open.
 
 **Changed files.** `claim_agent/static/` contains the capture screen, styles, voice playback and microphone worklet. `claim_agent/voice.py` contains the Gemini bridge. `api.py`, `storage.py` and `models.py` add capture completion. Tests are in `tests/test_capture.py` and `tests/test_browser_capture.py`, with an optional port parameter in the existing server test helper. Dependency manifests, `.env.example`, README, the M3 checklist, D-012 and this handoff were updated. The reference license is in `third_party/reference-LICENSE`.
 

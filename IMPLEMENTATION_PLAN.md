@@ -42,17 +42,19 @@
 Verified with seven application tests, including a two-process restart, relocation of an extracted ZIP and a byte-for-byte comparison with the submitted frame. The supported observation enters through `POST /books` under the sweep. A general-purpose event stream remains outside this slice.
 
 ### M3 — Live camera, voice and sweep guidance (about 3 hours)
-- [x] Build minimal camera/microphone interface (verified in desktop Chrome with synthetic devices).
-- [ ] Verify the selected real-time voice API with a minimal test.
+- [x] Build minimal camera/microphone interface (desktop Chrome and a physical Android sweep).
+- [x] Verify the selected real-time voice API with a minimal test (Windows SDK setup and Android greeting and spoken reply).
 - [x] Implement start/stop sweep and country/currency confirmation against the M2 API.
 - [ ] Add voice guidance for slow down, move closer, glare/blur and missed shelf.
-- [ ] Support interruption/correction.
+- [x] Support spoken interruption of current playback.
+- [ ] Apply spoken inventory corrections to the corresponding items.
+- [x] Verify Android voice and saved-frame retrieval on OnePlus Nord CE5 (CPH2717), sweep `eb15ab6e-b856-4c77-a059-eaf579673c0b`.
 - [ ] Stream inventory/status updates to the UI.
 - [ ] Keep capture usable if downstream analysis is slow.
 
 **Exit condition:** one continuous sweep can be performed with audible agent interaction and visible live updates.
 
-Partial M3 verification covers full-stream-size evidence, upload acknowledgement and retry, camera-only operation, and simulated interruption of queued audio. Credentialed Gemini turns and Android audio/camera behavior still require a handset test. Inventory corrections, scene-aware guidance and live inventory remain open.
+The Android handset check passed. The user heard the greeting, interrupted it mid-sentence, heard a reply that answered the question, and opened both evidence links they checked. Benchmark frame retrieval was independently verified against the original saved bytes. Inventory corrections, scene-aware guidance and live inventory remain open.
 
 ### M4 — Frame quality, detection and reconciliation (about 2.5 hours)
 - [ ] Sample frames at a practical rate; increase sampling when needed.
@@ -60,7 +62,10 @@ Partial M3 verification covers full-stream-size evidence, upload acknowledgement
 - [ ] Save frames and metadata.
 - [ ] Detect books, including horizontal stacks.
 - [ ] Detect non-book objects.
-- [ ] Associate detections across adjacent frames to avoid duplicate counting.
+- [x] Reconcile conservatively across translated overlapping frames and queue ambiguous links for review (verified with explicit fixtures and a portable export).
+- [x] Recover evidence-linked books across a tested viewpoint and scale change (Android replay counted two of five, with eight observations in review).
+- [x] Run reconciliation on End sweep before opening the browser packet and ZIP links.
+- [ ] Verify reconciliation on varied shelf views and the whole-room sweep.
 - [x] Keep provisional detections separate from reconciled inventory (cached frame analysis, verified packet isolation).
 
 **Exit condition:** stable item candidates with saved evidence references.

@@ -1,0 +1,199 @@
+"""Conservative association for overlapping views of a shelf."""
+
+from collections import Counter
+from dataclasses import dataclass
+from io import BytesIO
+from uuid import UUID, uuid5
+
+import numpy as np
+from PIL import Image
+
+from .alignment import Alignment, Box, Features, align, features
+from .models import Book, Frame, FrameBookBox, Reconciliation, Review
+from .storage import Storage
+
+UNIDENTIFIED = "Identity, dimensions and prices are unsupported by the detector."
+
+
+@dataclass
+class Track:
+    book: Book
+    box: Box
+
+
+@dataclass
+class ShelfView:
+    frame: Frame
+    data: bytes
+    gray: np.ndarray
+    boxes: list[Box]
+    keypoints: Features | None = None
+
+    def visual_features(self) -> Features:
+        if self.keypoints is None:
+            self.keypoints = features(self.data, self.boxes)
+        return self.keypoints
+
+
+def project_tracks(
+    previous: ShelfView, current: ShelfView, tracks: list[Track]
+) -> tuple[list[Box], Alignment | None] | None:
+    frame = current.frame
+    same_dimensions = (previous.frame.width_px, previous.frame.height_px) == (
+        frame.width_px,
+        frame.height_px,
+    )
+    shift = translation(previous.gray, current.gray) if same_dimensions else None
+    if shift is not None:
+        dx = round(shift[0] * frame.width_px / current.gray.shape[1])
+        dy = round(shift[1] * frame.height_px / current.gray.shape[0])
+        return [
+            (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+            for x1, y1, x2, y2 in (track.box for track in tracks)
+        ], None
+    aligned = align(previous.visual_features(), current.visual_features())
+    if aligned is None:
+        return None
+    return [aligned.project(track.box) for track in tracks], aligned
+
+
+def thumbnail(data: bytes) -> np.ndarray:
+    with Image.open(BytesIO(data)) as image:
+        gray = image.convert("L")
+        gray.thumbnail((192, 192), Image.Resampling.BILINEAR)
+        return np.asarray(gray, dtype=np.float64) / 255
+
+
+def translation(previous: np.ndarray, current: np.ndarray) -> tuple[int, int] | None:
+    """Estimate a translation and reject weak or competing image alignments."""
+    if previous.shape != current.shape or min(previous.shape) < 8:
+        return None
+    height, width = previous.shape
+    window = np.outer(np.hanning(height), np.hanning(width))
+    a = np.fft.fft2((previous - previous.mean()) * window)
+    b = np.fft.fft2((current - current.mean()) * window)
+    cross = b * a.conj()
+    response = np.fft.ifft2(cross / np.maximum(np.abs(cross), 1e-9)).real
+    y, x = np.unravel_index(response.argmax(), response.shape)
+    peak = response[y, x]
+    for oy in (-1, 0, 1):
+        for ox in (-1, 0, 1):
+            response[(y + oy) % height, (x + ox) % width] = -np.inf
+    if peak < 0.10 or peak < 1.5 * response.max():
+        return None
+    dx = int(x if x <= width // 2 else x - width)
+    dy = int(y if y <= height // 2 else y - height)
+    if (width - abs(dx)) * (height - abs(dy)) < 0.70 * width * height:
+        return None
+    a = previous[max(-dy, 0) : height - max(dy, 0), max(-dx, 0) : width - max(dx, 0)]
+    b = current[max(dy, 0) : height - max(-dy, 0), max(dx, 0) : width - max(-dx, 0)]
+    if min(a.std(), b.std()) < 0.03:
+        return None
+    correlation = ((a - a.mean()) * (b - b.mean())).mean() / (a.std() * b.std())
+    return (dx, dy) if correlation >= 0.92 else None
+
+
+def iou(a: Box, b: Box) -> float:
+    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    intersection = width * height
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - intersection
+    return intersection / union
+
+
+def review(frame: Frame, index: int, evidence: FrameBookBox, reason: str) -> Review:
+    return Review(
+        ref_id=uuid5(frame.id, f"review:{index}"), reason=reason, evidence=evidence
+    )
+
+
+def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
+    inputs = store.reconciliation_inputs(sweep_id)
+    if isinstance(inputs, Reconciliation):
+        return inputs
+
+    tracks: list[Track] = []
+    reviews: list[Review] = []
+    anchor: ShelfView | None = None
+    for frame, observations in inputs:
+        if not observations:
+            continue
+        data = store.evidence_bytes(sweep_id, frame)
+        view = ShelfView(
+            frame, data, thumbnail(data), [box.bbox_xyxy for box in observations]
+        )
+        projected: list[Box] = []
+        aligned = None
+        if anchor is not None:
+            projection = project_tracks(anchor, view, tracks)
+            if projection is None:
+                reviews.extend(
+                    review(
+                        frame,
+                        index,
+                        box,
+                        "Frame overlap could not be verified. Confirm whether this is an existing or additional book.",
+                    )
+                    for index, box in enumerate(observations)
+                )
+                continue
+            projected, aligned = projection
+
+        # Form all candidate sets before updating tracks so two observations
+        # in one frame can never claim the same existing inventory line.
+        candidates = [
+            [
+                (i, overlap)
+                for i, prior in enumerate(projected)
+                if (overlap := iou(box.bbox_xyxy, prior)) >= 0.30
+            ]
+            for box in observations
+        ]
+        claims = Counter(i for matches in candidates for i, _ in matches)
+        updates: dict[int, Box] = {}
+        new_tracks = []
+        for index, (box, matches) in enumerate(
+            zip(observations, candidates, strict=True)
+        ):
+            if not matches and (aligned is None or aligned.supports_new(box.bbox_xyxy)):
+                book = Book(
+                    id=uuid5(frame.id, f"book:{index}"),
+                    frame_ref=frame.frame_ref,
+                    status="unidentified",
+                    observations=[box],
+                )
+                new_tracks.append(Track(book, box.bbox_xyxy))
+            elif (
+                len(matches) == 1
+                and matches[0][1] >= 0.50
+                and claims[matches[0][0]] == 1
+                and (
+                    aligned is None
+                    or aligned.supports_link(tracks[matches[0][0]].box, box.bbox_xyxy)
+                )
+            ):
+                track = tracks[matches[0][0]]
+                track.book.observations.append(box)
+                updates[matches[0][0]] = box.bbox_xyxy
+            else:
+                reviews.append(
+                    review(
+                        frame,
+                        index,
+                        box,
+                        "Ambiguous cross-frame match. Confirm whether this observation belongs to an existing or additional book.",
+                    )
+                )
+        if updates or new_tracks:
+            for i, (track, projected_box) in enumerate(
+                zip(tracks, projected, strict=True)
+            ):
+                track.box = updates.get(i, projected_box)
+            tracks.extend(new_tracks)
+            anchor = view
+
+    books = [track.book for track in tracks]
+    reviews.extend(Review(ref_id=book.id, reason=UNIDENTIFIED) for book in books)
+    return store.publish_reconciliation(
+        sweep_id, Reconciliation(books=books, review_queue=reviews)
+    )

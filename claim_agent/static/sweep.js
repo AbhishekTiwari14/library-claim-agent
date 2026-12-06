@@ -5,8 +5,8 @@ const preview = byId("preview");
 const status = (id, text) => { byId(id).textContent = text; };
 let current = null;
 
-async function request(path, options) {
-  const response = await fetch(path, { ...options, signal: AbortSignal.timeout(20000) });
+async function request(path, options, timeout = 20000) {
+  const response = await fetch(path, { ...options, signal: AbortSignal.timeout(timeout) });
   if (!response.ok) throw new Error("Server returned HTTP " + response.status);
   return response.json();
 }
@@ -63,12 +63,16 @@ async function saveFrame(session) {
   }
 }
 
+async function analyzeSavedFrame(session, frame) {
+  const result = await request(session.base + "/analysis/" + frame.id, { method: "POST" });
+  session.analyzed.add(frame.id);
+  return result;
+}
+
 async function analyze(session, frame) {
   try {
     if (current === session) status("analysis-status", "Analyzing saved frame…");
-    const response = await fetch(session.base + "/analysis/" + frame.id, { method: "POST" });
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    const result = await response.json();
+    const result = await analyzeSavedFrame(session, frame);
     const url = session.base + "/" + result.frame.frame_ref;
     const image = new Image();
     image.src = url;
@@ -116,12 +120,12 @@ function lockSettings(locked) {
 byId("controls").addEventListener("submit", async event => {
   event.preventDefault();
   if (current) return;
-  const session = current = {};
+  const session = current = { analyzed: new Set() };
   lockSettings(true);
   byId("frames").replaceChildren();
   byId("analysis-result").replaceChildren();
   status("analysis-status", "");
-  byId("packet").hidden = byId("retry").hidden = true;
+  byId("packet").hidden = byId("export").hidden = byId("retry").hidden = true;
   status("upload", "Waiting for a camera frame.");
   status("capture", "Allow camera access to start your sweep.");
   status("voice-status", "");
@@ -171,17 +175,30 @@ byId("end").onclick = async () => {
   status("capture", "Ending sweep…");
   await session.upload;
   try {
-    await postJSON(session.base + "/complete", session.end);
+    if (!session.completed) {
+      await postJSON(session.base + "/complete", session.end);
+      session.completed = true;
+    }
+    status("capture", "Reconciling saved frames…");
+    await session.analysis;
+    // The server list also covers saved uploads whose acknowledgement was lost.
+    const packet = await request(session.base + "/packet");
+    for (const frame of packet.frames) {
+      if (!session.analyzed.has(frame.id)) await analyzeSavedFrame(session, frame);
+    }
+    await request(session.base + "/reconcile", { method: "POST" }, 120000);
     byId("packet").href = session.base + "/packet";
-    byId("packet").hidden = false;
+    byId("export").href = session.base + "/export";
+    byId("packet").hidden = byId("export").hidden = false;
     status("capture", "Sweep ended.");
     byId("end").hidden = true;
     byId("start").hidden = false;
     lockSettings(false);
     current = null;
   } catch (error) {
-    status("capture", "Camera stopped. Sweep end unconfirmed. " + error.message);
-    byId("end").textContent = "Retry end sweep";
+    const problem = session.completed ? "Reconciliation incomplete." : "Sweep end unconfirmed.";
+    status("capture", "Camera stopped. " + problem + " " + error.message);
+    byId("end").textContent = session.completed ? "Retry reconciliation" : "Retry end sweep";
     byId("end").disabled = false;
   }
 };

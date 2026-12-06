@@ -54,6 +54,12 @@ The first frame is taken when the preview is playing. The next is scheduled eigh
 
 To retry a request after a lost response, generate and supply the same UUID on each attempt. Use `id` for sweep and observation JSON, and `frame_id` for the frame form. Repeating identical input under that ID returns the stored result. Conflicting reuse returns HTTP 409. If the caller omits the ID, each submission creates a new record.
 
+## Reconcile provisional book observations
+
+In the browser, **End sweep** stops capture, waits for frame analysis, reconciles books and unlocks the packet and ZIP download. If reconciliation fails, use **Retry reconciliation** after checking the server. API callers can end capture, call `POST /api/sweeps/{sweep_id}/analysis/{frame_id}` for any saved frame without an analysis, then call `POST /api/sweeps/{sweep_id}/reconcile`. Repeating the frame upload, analysis or reconciliation preserves the count. Use this path on sweeps without manually entered books.
+
+The matcher checks overlap using translation or a local visual-feature affine fit. Ambiguous box links and observations with inadequate feature support go to evidence-linked review. The browser shows provisional frame counts during capture. The reconciled count can be lower than the true count.
+
 ## Reading the packet
 
 The sweep capture time is the earliest submitted frame timestamp. An explicitly ended browser sweep records elapsed capture seconds. Older sweeps and sweeps without a completion retain a null duration. Scale, shelf run, room geometry, spine dimensions, identification and prices remain unknown until supported. Each unidentified observation adds one to the physical count and one to `excluded_from_totals`, the count of inventory lines excluded from all financial totals. A zero included subtotal is the sum of the available priced lines. The review queue names each unidentified book and preserves the caller's reason.

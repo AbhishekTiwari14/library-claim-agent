@@ -43,6 +43,11 @@ class Frame(BaseModel):
     sha256: str
 
 
+class FrameBookBox(BaseModel):
+    frame_ref: str
+    bbox_xyxy: tuple[int, int, int, int]
+
+
 class Room(BaseModel):
     length_m: float | None = None
     width_m: float | None = None
@@ -88,6 +93,9 @@ class Book(BaseModel):
     id_confidence: float | None = None
     replacement_cost: Price = Field(default_factory=Price)
     used_value: Price = Field(default_factory=Price)
+    observations: list[FrameBookBox] = Field(
+        default_factory=list, exclude_if=lambda observations: not observations
+    )
 
 
 class Dimensions(BaseModel):
@@ -124,6 +132,14 @@ class Totals(BaseModel):
 class Review(BaseModel):
     ref_id: UUID
     reason: str
+    evidence: FrameBookBox | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class Reconciliation(BaseModel):
+    books: list[Book]
+    review_queue: list[Review]
 
 
 class Packet(BaseModel):
