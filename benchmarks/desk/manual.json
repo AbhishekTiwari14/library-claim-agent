@@ -1,0 +1,5 @@
+{
+  "rule": "Axis-aligned visible book extent in original pixels, xyxy. Process predictions in descending score; match to the highest-IoU unused manual box if IoU >= 0.50. Both methods use score >= 0.25, no augmentation or rotation trials.",
+  "upright.png": [[5,3,65,591],[56,4,137,591],[132,3,198,592],[193,5,308,595],[300,7,417,596],[397,8,497,595]],
+  "stack.jpg": [[147,44,812,148],[99,121,775,177],[113,171,814,315],[145,308,812,401],[130,386,819,538],[116,528,795,615]]
+}

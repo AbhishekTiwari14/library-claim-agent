@@ -1,22 +1,92 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Assignment and upstream reference inspected. Library-agent implementation awaits approval.  
+**Status:** M2 and the first M3 capture block have automated coverage. M3/M4 now displays provisional per-frame book proposals. Detector accuracy, credentialed voice and physical Android testing remain open.
+
+## M3/M4 desk detection slice
+
+**Follow-up failure investigation.** The exact Scofield PNG reproduced 0-of-6. Every physical spine had a correctly localized raw COCO book proposal below the fixed 0.25 confidence threshold. No integration fix was indicated. A separate pretrained spine detector matched 1/6 upright books with one extra and 1/6 stacked books with 15 extras. The live detector, its threshold, and the separation of provisional observations from claim totals are unchanged. The frozen development set, raw output tables, four overlays, timings and reproduction commands are in the [desk failure analysis](benchmarks/desk/README.md).
+
+Capture takes a first frame when the preview starts and schedules the next eight seconds after each successful upload acknowledgement. Upload and encoding time add to that interval. Failed uploads await retry. The screen now dispatches a separate analysis request after validating the acknowledgement. Slow analyses are processed in submission order. Camera and voice do not await the detector. Closing the page can discard browser-queued requests; saved originals can be replayed via the API.
+
+The detector reads checksum-verified M2 bytes, letterboxes to 640 × 640 for CPU YOLOv10n, filters COCO class 73 at confidence 0.25 and maps boxes back to the original pixels. The latest completed image, boxes, frame-local count and original evidence link appear together. Frame identity and capture time apply to every box in its stored analysis. Successful results persist under a unique frame ID. Failures remain retryable and do not become zero-detection results. No provisional observation writes a claim line.
+
+**Real-photo check.** Pete unseth's [Scofield books](https://commons.wikimedia.org/wiki/File:Scofield_books.png), CC BY-SA 4.0, shows six distinct spines labelled I–VI. The public 500 × 597 rendition contains no people or personal documents. Its SHA-256 is `0eee4ba512bcee9fc0544276607e62c1841659b7a9d93e81804743c955a92801`. Uploaded to an isolated fixture sweep with a synthetic timestamp, it produced **0 detections, 6 misses and 0 extras**. Processing took **550.0 ms** inside the analysis endpoint, including cold model initialization and excluding upload and database persistence. A separate direct detector invocation took 354 ms. No parameter tuning followed this sample.
+
+PowerShell commands used for the direct check and project verification:
+
+```powershell
+.venv\Scripts\python.exe -c "import os,time; from pathlib import Path; from claim_agent.detection import detect_books; data=(Path(os.environ['TEMP'])/'cozmo-scofield.png').read_bytes(); start=time.perf_counter(); print(detect_books(data)); print(time.perf_counter()-start)"
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/sweep.js
+git diff --check
+```
+
+The original 12 tests passed before implementation. New API tests simulate boxes or a detector exception to verify restart/replay identity, claim isolation, evidence retention and retry. The browser test uses synthetic camera input and a delayed simulated detector response to check capture progress and display before ending the sweep. These tests measure application behavior. The photo check above used the actual model. During verification, mypy flagged missing ONNX typing metadata and a test annotation, and Playwright rejected a built-in list method as a route handler. Both issues were corrected.
+
+Final verification: all 15 tests passed in 39.663 seconds. The delayed browser check received a second acknowledged upload before releasing the first analysis response. Ruff lint, formatting, mypy (10 Python files), JavaScript syntax and Git whitespace checks passed.
+
+Changed files include `claim_agent/detection.py`, `api.py`, `storage.py`, the capture HTML/JS, `requirements.txt`, `.gitignore`, two test modules, README and the three planning documents. The model weights are installed locally under `models/`; fresh checkouts require the README download. Ground truth, horizontal-stack performance, handset latency and cross-frame reconciliation remain open. The next desk check should compare predictions on another labelled shelf with upright and horizontal books before promoting any proposals into inventory.
+
 **Time constraint:** 48-hour assignment window. The brief estimates 15–20 actual hours.
 
 ## Current status
 - Assignment requirements, pass bars, output contract, constraints and deliverables have been reviewed.
 - Tentative architecture and implementation sequence have been planned.
 - Preferred stretch goal: independent checker, only after core requirements work.
-- **No implementation has started.**
-- The assignment document is the supplied DOCX, confirmed by the user. Its embedded link identifies the upstream reference. The workspace contains five Markdown documents and the DOCX, with no application, tests, media, or Git metadata.
+- The authoritative DOCX links to the inspected upstream reference. The current Git workspace now contains an independently implemented M2 API, tests and a labelled synthetic export.
 - Provisional capture and markets agreed with the user are Android Chrome, India/INR, and US/USD for the same ten books. The exact phone, room and metric reference remain open. The hard cutoff is 48 hours from receipt. The receipt timestamp is unknown.
 - Ground truth has not yet been collected.
 
 ## Immediate next actions
-1. Obtain approval of the audit and sequence. Confirm the receipt time, physical room, phone, accessible live credentials and calibration options.
-2. Collect ground truth before tuning and test the unmodified reference on the phone. Select the same ten book IDs for local searches in both countries.
-3. After approval, build the first vertical slice. A captured frame should survive a restart, appear in live inventory and resolve from the exported packet. Record stage timings from the start.
+1. Run the capture screen on port 8000 using the [Windows and Android instructions](README.md#run-locally). On the phone, verify preview, frame detail and an audible interrupted conversation. A short bench check can happen before the evaluation room becomes available.
+2. When the room is available, confirm calibration options and collect ground truth before tuning.
+
+## M3 capture and voice verification, 6 December 2026
+
+The root screen confirms country and currency, requests a rear-facing camera and microphone independently, and previews the camera. It captures on startup and eight seconds after each successful upload. The JPEG canvas uses the current videoWidth and videoHeight. An acknowledged M2 response creates the visible link and size. An unconfirmed upload can be retried with the original bytes and ID. End sweep releases media, waits for the current upload, and posts the measured duration to the same sweep. The server accepts a retry of an already saved frame after completion and rejects new frames.
+
+The audio path uses a server-only Gemini key, PCM over a same-origin WebSocket and the reference's playback queue and interruption pattern. The provider receives audio only. A missing key releases the mic while camera capture continues. No credentialed Gemini call or physical phone observation was made in this block.
+
+| Automated check | Observed result |
+|---|---|
+| Before editing, `.venv\Scripts\python.exe -m unittest discover -s tests -p test_evidence.py -v` | All 7 M2 tests passed. |
+| Final PowerShell run with `$env:CAPTURE_TEST_PORT = '8000'` followed by `.venv\Scripts\python.exe -m unittest discover -s tests -v` | 12 passed in 31.818 seconds, including all 7 M2 tests, 3 capture/voice API tests and 2 headless desktop Chrome tests. |
+| Browser with simulated camera and mic | Requested the environment camera. With no key, the mic track ended. A forced HTTP 503 left the upload unconfirmed with no saved link. Retry yielded a working link with the stream's exact dimensions. A second automatic upload completed. The ended US/USD test sweep held two frames, an elapsed duration and zero books. |
+| Browser with simulated provider messages | Real Web Audio scheduled two output buffers, stopped both on interruption, scheduled the subsequent response, and stopped it on sweep end. The worklet sent microphone PCM chunks. |
+| Server with simulated provider session | Sent a locale-aware greeting request and forwarded input PCM. An interrupted provider message containing stale audio emitted only the stop control. Audio from the following turn reached the client. |
+| `.venv\Scripts\ruff.exe check claim_agent tests`, `.venv\Scripts\ruff.exe format --check claim_agent tests`, `.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests` | Lint, formatting and type checks passed across 9 Python files. |
+| `node --check claim_agent/static/sweep.js`, `node --check claim_agent/static/voice.js`, `node --check claim_agent/static/microphone.js` | All three parsed successfully. |
+
+The initial dependency download was blocked by sandbox networking and succeeded with approved access. Initial lint and type checks found style and test-annotation issues, corrected before the final run. All browser tests used isolated, labelled fixture storage and synthetic media. The API, UI and voice WebSocket shared port 8000 in the browser checks.
+
+**Remaining handset test.** With a Gemini Live key set on Windows, forward phone port 8000 to PC 127.0.0.1:8000 and open http://localhost:8000/ in Android Chrome. Confirm rear-camera selection, focus and frame readability. Interrupt the audible greeting mid-sentence with a new question and listen for queued speech to stop and a relevant answer. Record perceived delay and whether camera frames continue. The automated checks do not measure acoustic echo, handset latency, model access or real speech understanding. Scene-aware guidance, OCR, inventory corrections, pricing and geometry remain deferred.
+
+**Changed files.** `claim_agent/static/` contains the capture screen, styles, voice playback and microphone worklet. `claim_agent/voice.py` contains the Gemini bridge. `api.py`, `storage.py` and `models.py` add capture completion. Tests are in `tests/test_capture.py` and `tests/test_browser_capture.py`, with an optional port parameter in the existing server test helper. Dependency manifests, `.env.example`, README, the M3 checklist, D-012 and this handoff were updated. The reference license is in `third_party/reference-LICENSE`.
+
+## M2 verification, 6 December 2026
+
+Sweep creation, timestamped frame upload/retrieval, explicit unidentified-book observations, inventory counts, JSON retrieval and portable ZIP export are available. Uploading a frame creates zero books. One explicit observation counts as one physical book, adds a reason to review, leaves metadata, dimensions and per-book price amounts null, and contributes zero to included valuations. Storage checks both sweep ownership and saved bytes. Posting an observation requires a specific nonblank review reason.
+
+The end-to-end test creates a sweep, uploads a synthetic image and submits an observation over HTTP. It stops the first Uvicorn process, starts another against the same SQLite database and files, then retrieves and exports. After both servers stop, it moves the extracted folder, checks HTML links, decodes the image and compares its bytes with the upload. Separate tests cover absent/foreign frame references, changed or missing files on disk, invalid input, same-ID retries and conflicts, multiple observations sharing a frame, and the non-book output schema. The fixture source, example files and test databases are independent of the normal data directory.
+
+| Command from repository root | Final result |
+|---|---|
+| `.venv\Scripts\python.exe -m unittest discover -s tests -v` | 7 passed in 12.041 s, including the real process restart. |
+| `.venv\Scripts\ruff.exe check claim_agent tests` | All checks passed. |
+| `.venv\Scripts\ruff.exe format --check claim_agent tests` | All 6 Python files formatted. |
+| `.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests` | No issues in 6 source files. |
+
+The initial dependency install hit the sandbox's network restriction. The approved download succeeded. The first lint pass reported 9 findings. Import ordering and test literals were corrected, and the temporary ZIP's response-owned lifetime was documented. An initial six-test run passed with a test-client deprecation warning. The final suite uses HTTPX2 and adds the shared-frame case.
+
+The [example packet](examples/m2-fixture/claim_packet.json) was exported from another isolated API run, copied into `examples/m2-fixture/`, reopened at 960 × 540 and checked against the uploaded bytes. Its image SHA-256 is `64a9f737379fb5fe34733f1352e1b58199ea3ec8770c713bd623b8592aac2478`.
+
+Files added for M2 include `claim_agent/{__init__,api,models,storage,packet}.py`, `tests/test_evidence.py`, `requirements.txt`, `requirements-dev.txt`, `.gitignore`, `.env.example`, `README.md` and the three example export files. Planning updates are limited to this handoff, the M2 checklist in `IMPLEMENTATION_PLAN.md` and D-011 in `DECISIONS.md`.
+
+Real-device capture and voice, OCR/detection, metric measurements, sourced pricing, ground truth, pass bars and a timed clean-machine README setup remain unverified. There is no camera UI, generic event feed, autonomous observation creation or pricing stage in M2.
 
 ## Proposed architecture (not validated)
 React + TypeScript frontend; FastAPI backend; real-time voice provider to be selected after a feasibility test; vision/OCR for detection and spine reading; SQLite and saved frame files; explicit metric calibration; retrieval-only pricing; deterministic validation/totals; JSON and HTML/PDF outputs.
@@ -131,7 +201,7 @@ Inspected the DOCX text, tables and hyperlink relationships, all five local Mark
 | `python -m uvicorn live_demo.server:app --host 127.0.0.1 --port 4177` | Server started. GET / and /api/health, POST /api/sessions, GET the created session and its packet, and DELETE of the audit session all returned HTTP 200. The empty intake ZIP opened and contained `claim.md` and `evidence.json`. |
 | WebSocket /ws/live for that session | Connection accepted, then the server reported a Google API key was required. Health reported `has_api_key=false`. No credentialed call, real-device camera, audible speech or physical sweep was verified. |
 
-### Implications for implementation
+### Findings at the time of the reference audit
 
 - Keep the browser media capture, PCM playback/interruption handling, FastAPI WebSocket events and background update patterns as candidates for selective reuse. The reference stores intake sessions in memory, caches its ADK workflow by revision and pins selected photos. Its frontend sends a 512-pixel-wide JPEG every second and the server caps pinned photos at 20. Test full-resolution evidence alongside a lightweight guidance stream. Build durable sweep/frame/item IDs and links in the assignment.
 - The reference server checks loopback host and peer for both HTTP and WebSocket traffic. Chrome documents USB port forwarding to phone localhost for a bench test. A walkable connection and simultaneous media permissions require the actual handset. [Chrome Android port forwarding](https://developer.chrome.com/docs/devtools/remote-debugging/local-server) · [Media capture requirements](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia) · [Gemini Live interruption handling](https://ai.google.dev/gemini-api/docs/live-guide)
@@ -139,4 +209,4 @@ Inspected the DOCX text, tables and hyperlink relationships, all five local Mark
 - A planar reference can support measurements on the applicable plane. Room depth, ceiling height and additional walls need their own observable geometry in the same pass. Keep the ground-truth tape measurements out of inference. [OpenCV projective geometry](https://docs.opencv.org/4.x/d9/dab/tutorial_homography.html)
 - For one public sample work, Indian and US merchants expose physical offers and condition information. The sample pages describe different formats or ISBNs. Their existence verifies a possible source type only. Automated access, edition-equivalent coverage, availability, speed and 10-book coverage remain untested. Google Books sale data describes the eBookstore. [Bookchor India example](https://www.bookchor.com/book/9789390085545/atomic-habits) · [ThriftBooks US example](https://www.thriftbooks.com/w/atomic-habits-an-easy--proven-way-to-build-good-habits--break-bad-ones_james-clear/19493521/) · [Google Books volume fields](https://developers.google.com/books/docs/v1/reference/volumes)
 
-**Next recommended task after approval:** establish ground truth and perform a short Android Chrome trial on the actual shelf with a configured live model. Record an interruption, inspect a spine crop at captured resolution and identify which shelf and room dimensions the sweep can support. Keep the exact device, room and calibration method open until there is physical evidence.
+**Next recommended task when the physical environment is available:** establish ground truth and perform a short Android Chrome trial on the actual shelf with a configured live model. Record an interruption, inspect a spine crop at captured resolution and identify which shelf and room dimensions the sweep can support.
