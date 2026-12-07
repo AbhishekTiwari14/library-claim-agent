@@ -82,7 +82,17 @@ def live_server(
                 time.sleep(0.1)
             raise TimeoutError("Uvicorn startup timed out")
         finally:
-            process.terminate()
+            if process.poll() is None:
+                if sys.platform == "win32":
+                    # The virtualenv launcher can leave its Python child holding the log.
+                    subprocess.run(
+                        ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                        capture_output=True,
+                        check=False,
+                        timeout=10,
+                    )
+                if process.poll() is None:
+                    process.terminate()
             process.wait(timeout=10)
 
 

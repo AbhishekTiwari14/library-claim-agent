@@ -172,6 +172,7 @@ byId("controls").addEventListener("submit", async event => {
   byId("item-pricing").replaceChildren();
   status("analysis-status", "");
   byId("packet").hidden = byId("export").hidden = byId("measure").hidden = byId("retry").hidden = true;
+  byId("measure-wall").hidden = true;
   status("upload", "Waiting for a camera frame.");
   status("capture", "Allow camera access to start your sweep.");
   status("voice-status", "");
@@ -264,6 +265,8 @@ byId("end").onclick = async () => {
     byId("export").href = session.base + "/export";
     byId("measure").href = session.base + "/measure";
     byId("measure").hidden = !inventory.books.length;
+    byId("measure-wall").href = session.base + "/measure?target=wall";
+    byId("measure-wall").hidden = !packet.frames.length;
     byId("packet").hidden = byId("export").hidden = false;
     status("capture", finishMessage);
     byId("end").hidden = true;

@@ -1,5 +1,6 @@
 const byId = id => document.getElementById(id);
 const base = location.pathname.replace(/\/measure$/, "");
+const wallMode = new URLSearchParams(location.search).get("target") === "wall";
 const canvas = byId("corners");
 const context = canvas.getContext("2d");
 const bookSelect = byId("book");
@@ -9,6 +10,16 @@ let packet, image;
 let points = [];
 
 byId("export").href = base + "/export";
+if (wallMode) {
+  document.title = byId("heading").textContent = "Measure one wall";
+  byId("description").textContent = "Choose a saved frame that shows all four wall boundaries and a known-size rectangle flush with that wall.";
+  byId("book-field").hidden = true;
+  byId("plane-label").textContent = "The reference face and wall share a plane";
+}
+
+const selectedBook = () => wallMode ? null : packet.books[Number(bookSelect.value)];
+const savedMeasurement = () => wallMode ? packet.room.wall_measurement : selectedBook()?.spine_measurement;
+const cornerKey = wallMode ? "wall_corners_px" : "spine_corners_px";
 
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -22,6 +33,8 @@ function showMeasurement(measurement) {
     result.textContent = "No measurement saved for this frame.";
   } else if (measurement.review_reason) {
     result.textContent = "Saved for review. " + measurement.review_reason;
+  } else if (wallMode) {
+    result.textContent = `Saved wall estimate: ${measurement.width_m.toFixed(3)} m wide, ${measurement.height_m.toFixed(3)} m high, ${measurement.area_m2.toFixed(3)} m².`;
   } else {
     result.textContent = `Saved: ${measurement.height_cm.toFixed(2)} cm high, ${measurement.thickness_cm.toFixed(2)} cm thick.`;
   }
@@ -34,10 +47,17 @@ function redraw() {
     "Mark the next reference corner along its known width.",
     "Continue around the reference perimeter to mark the next corner.",
     "Mark the last reference corner.",
-    "Mark the first spine corner. Pick either end of the spine.",
-    "Mark the next spine corner on the same end, across its thickness.",
-    "Follow the long edge to the next spine corner.",
-    "Mark the last spine corner.",
+    ...(wallMode ? [
+      "Mark the top-left corner of the wall.",
+      "Mark the top-right corner of the wall.",
+      "Mark the bottom-right corner of the wall.",
+      "Mark the bottom-left corner of the wall.",
+    ] : [
+      "Mark the first spine corner. Pick either end of the spine.",
+      "Mark the next spine corner on the same end, across its thickness.",
+      "Follow the long edge to the next spine corner.",
+      "Mark the last spine corner.",
+    ]),
     "Check the points and save the measurement.",
   ];
   byId("instructions").textContent = instructions[points.length];
@@ -46,8 +66,7 @@ function redraw() {
   const frame = packet.frames.find(frame => frame.id === frameSelect.value);
   const scaleX = canvas.width / frame.width_px;
   const scaleY = canvas.height / frame.height_px;
-  const book = packet.books[Number(bookSelect.value)];
-  const observation = book.observations?.find(box => box.frame_ref === frame.frame_ref);
+  const observation = selectedBook()?.observations?.find(box => box.frame_ref === frame.frame_ref);
   const marker = 7 * canvas.width / canvas.getBoundingClientRect().width;
   if (observation) {
     const [x1, y1, x2, y2] = observation.bbox_xyxy.map((point, i) => point * (i % 2 ? scaleY : scaleX));
@@ -74,14 +93,14 @@ function redraw() {
 }
 
 function chooseFrame() {
-  const book = packet.books[Number(bookSelect.value)];
   const frame = packet.frames.find(frame => frame.id === frameSelect.value);
-  const saved = book.spine_measurement?.frame_id === frame.id ? book.spine_measurement : null;
+  const measurement = savedMeasurement();
+  const saved = measurement?.frame_id === frame.id ? measurement : null;
   byId("width").value = saved?.reference?.width_cm ?? "";
   byId("height").value = saved?.reference?.height_cm ?? "";
   byId("plane").checked = saved?.reference?.same_plane_confirmed ?? false;
   const referencePoints = saved?.reference?.corners_px ?? [];
-  points = referencePoints.length === 4 ? [...referencePoints, ...saved.spine_corners_px] : [...referencePoints];
+  points = referencePoints.length === 4 ? [...referencePoints, ...saved[cornerKey]] : [...referencePoints];
   showMeasurement(saved);
   image = null;
   canvas.hidden = byId("evidence").hidden = byId("save").disabled = true;
@@ -103,17 +122,18 @@ function chooseFrame() {
   redraw();
 }
 
-function chooseBook() {
-  const book = packet.books[Number(bookSelect.value)];
-  const refs = new Set([book.frame_ref, ...Array.from(book.observations ?? [], box => box.frame_ref)]);
-  frameSelect.replaceChildren(...packet.frames.filter(frame => refs.has(frame.frame_ref)).map(
+function listFrames() {
+  const book = selectedBook();
+  const refs = new Set([book?.frame_ref, ...Array.from(book?.observations ?? [], box => box.frame_ref)]);
+  const frames = book ? packet.frames.filter(frame => refs.has(frame.frame_ref)) : packet.frames;
+  frameSelect.replaceChildren(...frames.map(
     frame => new Option(`${frame.captured_at} · ${frame.width_px} × ${frame.height_px}`, frame.id),
   ));
-  frameSelect.value = book.spine_measurement?.frame_id ?? packet.frames.find(frame => frame.frame_ref === book.frame_ref).id;
+  frameSelect.value = savedMeasurement()?.frame_id ?? frames.find(frame => frame.frame_ref === book?.frame_ref)?.id ?? frames[0].id;
   chooseFrame();
 }
 
-bookSelect.onchange = chooseBook;
+bookSelect.onchange = listFrames;
 frameSelect.onchange = chooseFrame;
 canvas.onclick = event => {
   if (!image || points.length === 8 || byId("controls").disabled) return;
@@ -128,7 +148,7 @@ window.addEventListener("resize", redraw);
 
 byId("measurement").onsubmit = async event => {
   event.preventDefault();
-  const book = packet.books[Number(bookSelect.value)];
+  const book = selectedBook();
   const width = byId("width").value;
   const height = byId("height").value;
   const selection = {
@@ -137,16 +157,19 @@ byId("measurement").onsubmit = async event => {
       width_cm: Number(width), height_cm: Number(height), corners_px: points.slice(0, 4),
       same_plane_confirmed: byId("plane").checked,
     } : null,
-    spine_corners_px: points.slice(4),
+    [cornerKey]: points.slice(4),
   };
   byId("controls").disabled = true;
   try {
-    book.spine_measurement = await request(`${base}/books/${book.id}/spine-measurement`, {
+    const path = wallMode ? `${base}/wall-measurement` : `${base}/books/${book.id}/spine-measurement`;
+    const measurement = await request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(selection),
     });
-    showMeasurement(book.spine_measurement);
+    if (wallMode) packet.room.wall_measurement = measurement;
+    else book.spine_measurement = measurement;
+    showMeasurement(measurement);
   } catch (error) {
     result.textContent = "Measurement save unconfirmed. " + error.message;
   } finally {
@@ -156,14 +179,16 @@ byId("measurement").onsubmit = async event => {
 
 try {
   packet = await request(base + "/packet");
-  if (packet.books.length) {
-    bookSelect.replaceChildren(...packet.books.map(
-      (book, i) => new Option(`Book ${i + 1} · ${book.title ?? "Unidentified"}`, i),
-    ));
+  if (wallMode ? packet.frames.length : packet.books.length) {
+    if (!wallMode) {
+      bookSelect.replaceChildren(...packet.books.map(
+        (book, i) => new Option(`Book ${i + 1} · ${book.title ?? "Unidentified"}`, i),
+      ));
+    }
     byId("controls").disabled = false;
-    chooseBook();
+    listFrames();
   } else {
-    result.textContent = "There are no books in this sweep to measure.";
+    result.textContent = wallMode ? "There are no saved frames in this sweep." : "There are no books in this sweep to measure.";
   }
 } catch (error) {
   result.textContent = "Could not open the sweep. " + error.message;

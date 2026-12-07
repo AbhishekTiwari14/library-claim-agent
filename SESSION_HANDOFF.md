@@ -3,6 +3,26 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Single-wall geometry
+
+**Measure one wall** is available after End sweep for any sweep with a saved frame. The shared calibration screen takes a rectangle flush with the wall and all four visible wall corners in that same frame. The homography estimates wall width, height and area by averaging opposing rectified edges. The ZIP records `room.wall_measurement` with the source frame ID and relative link, the reference size, the pixel corners, the measured edges, the method and a qualitative confidence. An unusable selection saves null dimensions and an evidence-linked reason. Whole-room dimensions, floor area, total wall area and shelf run remain unknown.
+
+The angled fixture used a known 110 × 80 cm reference and an independently generated 4.20 × 2.70 m wall. Direct API points recovered **4.2000 m × 2.7000 m and 11.3400 m²**. The geometry and evidence check took 11.79 ms on the local example. The focused desktop Chrome run at a 900-pixel viewport went from Start and End sweep through manual clicks to ZIP and estimated **4.1776 m × 2.6887 m and 11.2324 m²** (0.95% area error). The ZIP frame matched the saved JPEG byte-for-byte. An initial 390-pixel viewport run measured 11.9753 m² (5.60% area error), outside that test's 0.50 m² tolerance. The wider viewport reduces click quantization on this fixture. The initial full run also hit the known Windows fixture log handle lock, so test cleanup now stops the launcher and its child. [Synthetic API ZIP](data/wall-calibration/synthetic-wall.zip) · [Extracted report](data/wall-calibration/export/report.html)
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_wall_measurement.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_browser_capture.py -k wall -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/measure.js
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All 48 tests passed in 93.493 seconds. Ruff lint and formatting, mypy, both JavaScript syntax checks and the staged whitespace check passed. No tape-measured wall was available for comparison. For the physical check, capture a frame showing the full wall and a flush reference. Use only the reference dimensions as app inputs and keep the independent wall tape measurements in the evaluation sheet.
+
 ## Non-book tracking across saved frames
 
 The existing YOLOv10n frame analysis now runs once per saved frame for both books and eligible non-book categories. Tracking uses the existing translation and local-feature alignment, then matches by category and projected overlap. It keeps the first evidence-linked ID, stores supporting boxes and frame references, and exports unresolved proposals for review. A disjoint same-category sighting stays in review when a previous item of that category has no verified current match. Replays reuse saved tracks. A cached analysis from before this change gains item proposals while preserving its original book results. An existing first-frame valuation is kept when the same stable item is recovered.

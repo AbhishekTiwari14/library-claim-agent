@@ -74,9 +74,12 @@ class CalibrationReference(Input):
     same_plane_confirmed: bool = False
 
 
-class SpineMeasurementInput(Input):
+class PlanarSelection(Input):
     frame_id: UUID
     reference: CalibrationReference | None = None
+
+
+class SpineMeasurementInput(PlanarSelection):
     spine_corners_px: list[PixelPoint] = Field(default_factory=list, max_length=4)
 
 
@@ -97,6 +100,23 @@ class SpineMeasurement(SpineMeasurementInput):
     processing_ms: float | None = None
 
 
+class WallMeasurementInput(PlanarSelection):
+    wall_corners_px: list[PixelPoint] = Field(default_factory=list, max_length=4)
+
+
+class WallMeasurement(WallMeasurementInput):
+    frame_ref: str
+    method: Literal["manual_planar_homography"] = "manual_planar_homography"
+    confidence: Literal["low"] | None = None
+    width_edges: list[MeasuredEdge] = Field(default_factory=list)
+    height_edges: list[MeasuredEdge] = Field(default_factory=list)
+    width_m: float | None = None
+    height_m: float | None = None
+    area_m2: float | None = None
+    review_reason: str | None = None
+    processing_ms: float | None = None
+
+
 class Room(BaseModel):
     length_m: float | None = None
     width_m: float | None = None
@@ -106,6 +126,9 @@ class Room(BaseModel):
     shelved_wall_area_m2: float | None = None
     scale_method: str | None = None
     confidence: float | None = None
+    wall_measurement: WallMeasurement | None = Field(
+        default=None, exclude_if=lambda measurement: measurement is None
+    )
 
 
 class PriceSource(BaseModel):

@@ -9,19 +9,19 @@
 </head>
 <body>
 <main>
-  <h1>Measure book spines</h1>
+  <h1 id="heading">Measure book spines</h1>
   <a id="export">Download claim packet</a>
-  <p>Choose a saved frame that shows the book and a known-size rectangle flush with the spine face.</p>
+  <p id="description">Choose a saved frame that shows the book and a known-size rectangle flush with the spine face.</p>
   <form id="measurement" style="display:block">
     <fieldset id="controls" disabled>
       <legend>Manual calibration</legend>
       <div class="measurement-fields">
-        <label>Book<select id="book"></select></label>
+        <div id="book-field"><label>Book<select id="book"></select></label></div>
         <label>Saved frame<select id="frame"></select></label>
         <label>Reference width (cm)<input id="width" type="number" step="any"></label>
         <label>Reference height (cm)<input id="height" type="number" step="any"></label>
       </div>
-      <label class="plane"><input id="plane" type="checkbox"> The reference face and spine share a plane</label>
+      <label class="plane"><input id="plane" type="checkbox"> <span id="plane-label">The reference face and spine share a plane</span></label>
       <p id="instructions"></p>
       <canvas id="corners" aria-label="Saved frame for selecting measurement corners" hidden></canvas>
       <a id="evidence" target="_blank" rel="noopener" hidden>Open original frame</a>

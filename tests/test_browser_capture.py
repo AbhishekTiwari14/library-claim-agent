@@ -3,7 +3,9 @@
 import json
 import os
 import unittest
+from base64 import b64encode
 from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,6 +15,7 @@ import httpx2
 from playwright.sync_api import Browser, Route, expect, sync_playwright
 from test_evidence import live_server
 from test_measurement import HEIGHT, WIDTH, measurement_fixture
+from test_wall_measurement import WALL_HEIGHT_PX, WALL_WIDTH_PX, angled_wall_fixture
 
 
 class BrowserCaptureTest(unittest.TestCase):
@@ -138,6 +141,78 @@ class BrowserCaptureTest(unittest.TestCase):
             self.assertAlmostEqual(book["spine_thickness_cm"], 3, delta=0.15)
             self.assertEqual(archive.read(book["spine_measurement"]["frame_ref"]), data)
             self.assertEqual(book["spine_measurement"]["frame_id"], frame["id"])
+
+    def test_end_sweep_wall_calibration_and_zip(self):
+        image, reference, boundary = angled_wall_fixture()
+        page = self.page
+        page.set_viewport_size({"width": 900, "height": 920})
+        page.evaluate(
+            """({width, height, data}) => {
+              navigator.mediaDevices.getUserMedia = async ({ video }) => {
+                if (!video) return new AudioContext().createMediaStreamDestination().stream;
+                const image = new Image();
+                image.src = 'data:image/png;base64,' + data;
+                await image.decode();
+                const canvas = document.createElement('canvas');
+                canvas.width = width; canvas.height = height;
+                const context = canvas.getContext('2d');
+                setInterval(() => context.drawImage(image, 0, 0), 100);
+                return canvas.captureStream(10);
+              };
+            }""",
+            {
+                "width": WALL_WIDTH_PX,
+                "height": WALL_HEIGHT_PX,
+                "data": b64encode(image).decode(),
+            },
+        )
+        page.get_by_role("button", name="Start sweep").click()
+        evidence = page.locator("#frames a").first
+        expect(evidence).to_be_visible()
+        href = evidence.get_attribute("href")
+        assert href is not None
+        response = self.api.get(href).raise_for_status()
+        page.get_by_role("button", name="End sweep").click()
+        page.get_by_role("link", name="Measure one wall").click(timeout=25000)
+        canvas = page.locator("#corners")
+        expect(canvas).to_be_visible()
+        page.get_by_label("Reference width (cm)").fill("110")
+        page.get_by_label("Reference height (cm)").fill("80")
+        page.get_by_label("The reference face and wall share a plane").check()
+        bounds = canvas.bounding_box()
+        assert bounds is not None
+        for x, y in reference + boundary:
+            canvas.click(
+                position={
+                    "x": x * bounds["width"] / WALL_WIDTH_PX,
+                    "y": y * bounds["height"] / WALL_HEIGHT_PX,
+                }
+            )
+        page.get_by_role("button", name="Save measurement").click()
+        expect(page.get_by_role("status")).to_contain_text("Saved wall estimate")
+        page.reload()
+        expect(page.get_by_role("status")).to_contain_text("Saved wall estimate")
+        with page.expect_download() as event:
+            page.get_by_role("link", name="Download claim packet").click()
+        with ZipFile(event.value.path()) as archive:
+            packet = json.loads(archive.read("claim_packet.json"))
+            wall = packet["room"]["wall_measurement"]
+            self.assertAlmostEqual(wall["width_m"], 4.2, delta=0.15)
+            self.assertAlmostEqual(wall["height_m"], 2.7, delta=0.10)
+            self.assertAlmostEqual(wall["area_m2"], 11.34, delta=0.50)
+            self.assertIsNone(packet["room"]["floor_area_m2"])
+            self.assertIsNone(packet["room"]["wall_area_m2"])
+            (frame,) = packet["frames"]
+            self.assertEqual(wall["frame_ref"], frame["frame_ref"])
+            self.assertEqual(response.content, archive.read(wall["frame_ref"]))
+            self.assertEqual(sha256(response.content).hexdigest(), frame["sha256"])
+            self.assertIn(
+                "Open wall measurement frame", archive.read("report.html").decode()
+            )
+            print(
+                f"Synthetic wall browser estimate {wall['width_m']} m × {wall['height_m']} m, {wall['area_m2']} m²",
+                flush=True,
+            )
 
     def test_provisional_boxes_appear_during_active_capture(self):
         page = self.page

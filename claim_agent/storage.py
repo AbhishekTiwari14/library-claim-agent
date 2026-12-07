@@ -27,6 +27,7 @@ from .models import (
     Sweep,
     SweepInput,
     Valuation,
+    WallMeasurement,
 )
 from .packet import calculate_totals, item_bounds
 
@@ -71,6 +72,9 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS spine_measurements (
                     sweep_id TEXT NOT NULL REFERENCES sweeps(id), book_id TEXT NOT NULL,
                     result TEXT NOT NULL, PRIMARY KEY (sweep_id, book_id)
+                );
+                CREATE TABLE IF NOT EXISTS wall_measurements (
+                    sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id), result TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS items (
                     id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL, frame_ref TEXT NOT NULL,
@@ -335,6 +339,14 @@ class Storage:
             ).fetchall()
         return [Frame(**dict(row)) for row in rows]
 
+    def save_wall_measurement(self, sweep_id: UUID, result: WallMeasurement) -> None:
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO wall_measurements VALUES (?, ?) "
+                "ON CONFLICT(sweep_id) DO UPDATE SET result=excluded.result",
+                (str(sweep_id), result.model_dump_json()),
+            )
+
     @staticmethod
     def items(db: sqlite3.Connection, sweep_id: UUID) -> list[Item]:
         return [
@@ -469,6 +481,12 @@ class Storage:
             }
             items = self.items(db, sweep_id)
             item_reviews = self.tracking_reviews(db, sweep_id) or []
+            wall = db.execute(
+                "SELECT result FROM wall_measurements WHERE sweep_id=?", key
+            ).fetchone()
+        wall_measurement = (
+            WallMeasurement.model_validate_json(wall["result"]) if wall else None
+        )
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows
@@ -479,6 +497,14 @@ class Storage:
         if reconciled is not None:
             books, reviews = reconciled.books, reconciled.review_queue
         reviews.extend(item_reviews)
+        if wall_measurement and wall_measurement.review_reason:
+            reviews.append(
+                Review(
+                    ref_id=sweep_id,
+                    reason=wall_measurement.review_reason,
+                    frame_ref=wall_measurement.frame_ref,
+                )
+            )
         for book in books:
             measurement = measurements.get(str(book.id))
             if measurement is not None:
@@ -518,7 +544,7 @@ class Storage:
                 duration_s=end["duration_s"] if end else None,
             ),
             frames=frames,
-            room=Room(),
+            room=Room(wall_measurement=wall_measurement),
             books=books,
             items=items,
             review_queue=reviews,

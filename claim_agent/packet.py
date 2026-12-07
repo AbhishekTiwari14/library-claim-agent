@@ -183,6 +183,20 @@ def report_html(packet_json: str) -> str:
         if item_rows
         else ""
     )
+    wall = packet.room.wall_measurement
+    if (
+        wall
+        and wall.width_m is not None
+        and wall.height_m is not None
+        and wall.area_m2 is not None
+    ):
+        wall_report = (
+            f"<p>Selected wall estimate: {wall.width_m:.3f} m wide, {wall.height_m:.3f} m high, "
+            f"{wall.area_m2:.3f} m². Manual planar calibration ({wall.confidence} confidence). "
+            f'<a href="{escape(wall.frame_ref)}">Open wall measurement frame</a></p>'
+        )
+    else:
+        wall_report = "<p>No calibrated wall measurement is available.</p>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Library claim packet</title></head>
 <body><h1>Library claim packet</h1>
@@ -198,7 +212,8 @@ Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <th>Spine dimensions</th><th>New replacement</th><th>Used market</th></tr></thead>
 <tbody>{rows}</tbody></table>
 {item_table}
+<h2>Room geometry</h2>{wall_report}
 <h2>Review queue</h2><ul>{reviews}</ul>
-<p>Room and shelf run measurements are unavailable in this export.</p>
+<p>Whole-room floor area, total wall area and shelf run are unavailable in this export.</p>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>
 """

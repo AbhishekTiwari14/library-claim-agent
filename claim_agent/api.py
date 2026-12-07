@@ -19,7 +19,7 @@ from starlette.background import BackgroundTask
 from .detection import FrameAnalysis
 from .item_pricing import confirm_item_value, price_sweep_items
 from .items import detect_sweep_items, record_artwork
-from .measurement import measure_spine
+from .measurement import measure_spine, measure_wall
 from .models import (
     ArtworkObservation,
     BookObservation,
@@ -35,6 +35,8 @@ from .models import (
     SpineMeasurementInput,
     SweepInput,
     Valuation,
+    WallMeasurement,
+    WallMeasurementInput,
 )
 from .ocr import identify_spines
 from .packet import report_html
@@ -97,6 +99,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get(base + "/measure", include_in_schema=False)
     def measurement_screen(sweep_id: UUID) -> FileResponse:
         return FileResponse(assets / "measure.html")
+
+    @app.post(base + "/wall-measurement")
+    def save_wall(sweep_id: UUID, selection: WallMeasurementInput) -> WallMeasurement:
+        packet = store.packet(sweep_id)
+        frame = next(
+            (frame for frame in packet.frames if frame.id == selection.frame_id), None
+        )
+        if frame is None:
+            raise HTTPException(404, "Frame not found in this sweep.")
+        started = perf_counter()
+        result = measure_wall(frame, store.evidence_bytes(sweep_id, frame), selection)
+        result.processing_ms = round((perf_counter() - started) * 1000, 2)
+        store.save_wall_measurement(sweep_id, result)
+        return result
 
     @app.post(base + "/books/{book_id}/spine-measurement")
     def save_measurement(

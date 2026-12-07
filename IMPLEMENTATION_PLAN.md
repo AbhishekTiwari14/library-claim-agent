@@ -90,6 +90,8 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 - [ ] Calculate shelf run from reconciled shelf/book positions.
 - [ ] Derive room floor/wall/shelved-wall areas only where geometry is observable.
 - [x] Export null spine dimensions and a review reason without usable calibration.
+- [x] Verify single-wall width, height and area from a flush reference on a synthetic angled frame through the browser ZIP.
+- [ ] Compare the single-wall estimate against independent tape measurements.
 - [ ] Compare against tape measurements and 20-spine sample.
 
 **Exit condition:** method and error are documented; no uncalibrated centimetre claims.
