@@ -78,6 +78,7 @@ async function cameraFrame() {
 async function saveFrame(session) {
   byId("retry").hidden = true;
   status("upload", "Uploading frame…");
+  const startedAt = performance.now();
   try {
     // A retry reuses both the bytes and the ID, including after a lost acknowledgement.
     const frame = session.pending ??= await cameraFrame();
@@ -90,6 +91,7 @@ async function saveFrame(session) {
         ack.width_px !== frame.width || ack.height_px !== frame.height) {
       throw new Error("Frame acknowledgement does not match the submitted image");
     }
+    const uploadMs = Math.round(performance.now() - startedAt);
     session.pending = null;
     const link = document.createElement("a");
     link.href = session.base + "/" + ack.frame_ref;
@@ -99,9 +101,17 @@ async function saveFrame(session) {
     const item = document.createElement("li");
     item.append(link);
     byId("frames").prepend(item);
-    status("upload", "Saved frames: " + byId("frames").children.length);
+    const nextInterval = session.end ? null : 4000;
+    session.timing = { uploadMs, nextIntervalMs: nextInterval, blurRecapture: false };
+    window.__lastCaptureTiming = session.timing;
+    status(
+      "upload",
+      nextInterval === null
+        ? `Saved frames: ${byId("frames").children.length} (${uploadMs} ms)`
+        : `Saved frames: ${byId("frames").children.length} (${uploadMs} ms, next ${(nextInterval / 1000).toFixed(1)} s)`,
+    );
     session.analysis = (session.analysis || Promise.resolve()).then(() => analyze(session, ack));
-    if (!session.end) scheduleCapture(session, 4000);
+    if (!session.end) scheduleCapture(session, nextInterval);
   } catch (error) {
     status("upload", "Frame upload unconfirmed. " + error.message + ".");
     byId("retry").hidden = Boolean(session.end);
@@ -138,6 +148,8 @@ async function analyze(session, frame) {
       session.nextRecaptureAt = performance.now() + 12000;
       session.recaptureSource = frame.id;
       status("recapture-status", "That view looks blurred. Hold the camera steady while I take another frame.");
+      session.timing = { ...(session.timing || {}), nextIntervalMs: 2500, blurRecapture: true };
+      window.__lastCaptureTiming = session.timing;
       scheduleCapture(session, 2500);
     }
     session.voice?.sendView({ type: "view", frame_id: frame.id, recapture });

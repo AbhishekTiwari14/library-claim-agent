@@ -57,6 +57,10 @@ class BrowserCaptureTest(unittest.TestCase):
         )
 
     def test_upload_failure_retry_and_camera_only_capture(self):
+        self.assertEqual(self.api.get("/").headers.get("cache-control"), "no-store")
+        self.assertEqual(
+            self.api.get("/static/sweep.js").headers.get("cache-control"), "no-store"
+        )
         page = self.page
         page.evaluate("""() => {
           const media = navigator.mediaDevices;
@@ -83,6 +87,10 @@ class BrowserCaptureTest(unittest.TestCase):
         page.get_by_role("button", name="Retry upload").click()
         evidence = page.locator("#frames a").first
         expect(evidence).to_contain_text(f"{dimensions[0]} × {dimensions[1]}")
+        expect(page.locator("#upload")).to_contain_text("next 4.0 s")
+        self.assertEqual(
+            page.evaluate("window.__lastCaptureTiming.nextIntervalMs"), 4000
+        )
         frame_url = evidence.get_attribute("href")
         assert frame_url is not None
         self.assertEqual(self.api.get(frame_url).status_code, 200)

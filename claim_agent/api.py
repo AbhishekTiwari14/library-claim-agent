@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from zipfile import ZipFile
 
-from fastapi import FastAPI, Form, HTTPException, UploadFile, WebSocket
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -101,6 +101,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     assets = Path(__file__).with_name("static")
     app.mount("/static", StaticFiles(directory=assets), name="static")
+
+    @app.middleware("http")
+    async def no_store_ui_assets(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if (
+            path == "/"
+            or path.startswith("/static/")
+            or path.endswith(("/measure", "/shelving"))
+        ):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/", include_in_schema=False)
     def screen() -> FileResponse:

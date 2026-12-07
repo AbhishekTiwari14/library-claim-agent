@@ -359,3 +359,80 @@ class ReconciliationTest(unittest.TestCase):
             self.assertEqual(
                 reviews[: len(result["review_queue"])], result["review_queue"]
             )
+
+    def test_isolated_initial_anchor_falls_back_to_aligned_cluster(self):
+        rng = Random(99)
+        unaligned = Image.new("RGB", (192, 128))
+        unaligned.putdata(
+            [(v, v, v) for v in (rng.randrange(40, 210) for _ in range(192 * 128))]
+        )
+        draw = ImageDraw.Draw(unaligned)
+        draw.rectangle((40, 25, 110, 105), fill="#8b3a3a")
+        draw.text((48, 35), "DISTANT\nUNALIGNED\nSHELF", fill="white")
+        with BytesIO() as stream:
+            unaligned.save(stream, "PNG")
+            outlier = stream.getvalue()
+        outlier_box = [40, 25, 110, 105]
+        images = synthetic_scene((LEFT, RIGHT), (0, 18))
+        detections = {
+            outlier: [
+                {"bbox_xyxy": outlier_box, "confidence": 0.30, "status": "unidentified"}
+            ],
+            images[0]: [
+                {"bbox_xyxy": list(box), "confidence": 0.90, "status": "unidentified"}
+                for box in (LEFT, RIGHT)
+            ],
+            images[1]: [
+                {
+                    "bbox_xyxy": pan(box, 18),
+                    "confidence": 0.90,
+                    "status": "unidentified",
+                }
+                for box in (LEFT, RIGHT)
+            ],
+        }
+        with TemporaryDirectory() as tmp, TestClient(create_app(Path(tmp))) as client:
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            with patch(
+                "claim_agent.detection.detect_frame",
+                side_effect=lambda data: (detections[data], []),
+            ):
+                frames = []
+                for idx, data in enumerate([outlier, *images]):
+                    frame = (
+                        client.post(
+                            base + "/frames",
+                            data={
+                                "captured_at": (
+                                    EPOCH + timedelta(seconds=idx)
+                                ).isoformat()
+                            },
+                            files={"image": ("synthetic.png", data, "image/png")},
+                        )
+                        .raise_for_status()
+                        .json()
+                    )
+                    client.post(base + "/analysis/" + frame["id"]).raise_for_status()
+                    frames.append(frame)
+                client.post(
+                    base + "/complete",
+                    json={
+                        "ended_at": (EPOCH + timedelta(seconds=3)).isoformat(),
+                        "duration_s": 3,
+                    },
+                ).raise_for_status()
+                reconciled = client.post(base + "/reconcile").raise_for_status().json()
+        self.assertEqual(len(reconciled["books"]), 2)
+        self.assertEqual(
+            [len(book["observations"]) for book in reconciled["books"]], [2, 2]
+        )
+        held = [
+            row
+            for row in reconciled["review_queue"]
+            if "Frame overlap could not be verified" in row["reason"]
+        ]
+        self.assertEqual(
+            [row["evidence"] for row in held],
+            [{"frame_ref": frames[0]["frame_ref"], "bbox_xyxy": outlier_box}],
+        )

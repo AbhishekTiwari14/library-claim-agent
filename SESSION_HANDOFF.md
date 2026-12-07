@@ -3,6 +3,16 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR (from the sharpest valid saved observation), India/INR pricing, non-book detection/tracking and deterministic final summary display/speech before making the packet available. Manual calibrated spine, wall, room and shelving measurements have synthetic coverage. Whole-room evaluation is deferred.
 
+## Sweep 0c12e6c4 investigation, cache-control, capture timing and anchor fallback
+
+1. **Why sweep `0c12e6c4-4f59-4c08-9b04-5a14e8f0ae30` ran 8.26 s intervals:**
+   - The port-8000 Uvicorn process (`PID 15844`) had been running since `10:17:47` (`GET /api/sweeps/.../summary` returned HTTP `404`), and `uvicorn-https-20261207-101747.out.log` showed no `GET /` or `GET /static/sweep.js` requests for `0c12e6c4`, only `/static/measure.js` (`200`) and `/static/sweep.css` (`304`). FastAPI `StaticFiles` also omitted `Cache-Control`, so Android Chrome executed the cached pre-`213ee16` `sweep.js` (`8000` ms / `4000` ms blur; server-logged `dt = 8.22–8.39 s` normal and `4.61–4.73 s` on blur, showing ~270 ms upload/encode overhead rather than slow uploads).
+   - Added `Cache-Control: no-store` for `/`, `/static/*`, `/measure`, and `/shelving` in `claim_agent/api.py`, and instrumented `#upload` and `window.__lastCaptureTiming` in `claim_agent/static/sweep.js` with `uploadMs` and `nextIntervalMs` (`4000` / `2500` ms).
+2. **Poor initial anchor (`F04`, `365a8b46`) and conservative fallback (`claim_agent/reconciliation.py`):**
+   - `F04` (`[154,402,304,852]` divider + `[271,492,386,820]` distant pile, confidences `0.303`, `0.300`) was the first frame with admitted boxes, so `reconcile_sweep` locked `anchor = F04`. Because zero later frames aligned with `F04`, all 32 later observations were held as unverified overlap.
+   - `reconcile_from` now retries from the earliest subsequent view with the most aligned peers only when the initial `0`-index anchor achieves `aligned_views == 0` across a multi-view sweep.
+   - **Replay results:** `cb676c51` (3 books: 2 correct, 0 dup, 1 FP), `pilot-13` (1 book: 1 correct, 0 dup, 0 FP), and `android-5` (2 books: 2 correct, 0 dup, 0 FP) are unchanged. On `0c12e6c4`, `F04` is now held for unverified overlap (eliminating the red-divider and distant-pile FPs) and reconciliation unlocks 7 aligned frames starting at `F08` (`55826543`, 6 aligned peers), exporting 3 books (`F08#1`, `F08#2`, `F09#1` — all multi-book YOLOv10n boxes with 0 single-spine matches and 0 exact duplicates) and holding 31 observations (`19` unverified overlap, `10` ambiguous cross-frame, `2` same-frame duplicate).
+
 ## Sweep cb676c51 validation, OCR crop selection, capture interval and final summary
 
 1. **Reconciliation validation (`cb676c51-8a25-46d7-9094-e0b1a7957394`, 22 frames, 13 GT books, 8 GT non-book items):**
