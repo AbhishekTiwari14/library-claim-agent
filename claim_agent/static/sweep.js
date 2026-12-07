@@ -101,7 +101,7 @@ async function saveFrame(session) {
     byId("frames").prepend(item);
     status("upload", "Saved frames: " + byId("frames").children.length);
     session.analysis = (session.analysis || Promise.resolve()).then(() => analyze(session, ack));
-    if (!session.end) session.timer = setTimeout(() => capture(session), 8000);
+    if (!session.end) scheduleCapture(session, 8000);
   } catch (error) {
     status("upload", "Frame upload unconfirmed. " + error.message + ".");
     byId("retry").hidden = Boolean(session.end);
@@ -123,30 +123,82 @@ async function analyze(session, frame) {
     image.src = url;
     await image.decode();
     if (current !== session) return;
-    const canvas = document.createElement("canvas");
-    canvas.width = frame.width_px;
-    canvas.height = frame.height_px;
-    canvas.style.width = "100%";
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(image, 0, 0);
-    ctx.strokeStyle = "#00ff64";
-    ctx.lineWidth = Math.max(2, canvas.width / 350);
-    for (const book of result.books) {
-      const [x1,y1,x2,y2] = book.bbox_xyxy;
-      ctx.strokeRect(x1,y1,x2-x1,y2-y1);
-    }
-    const link = document.createElement("a");
-    link.href = url;
-    link.target = "_blank";
-    link.rel = "noopener";
-    link.textContent = "Open evidence · " + new Date(frame.captured_at).toLocaleTimeString();
-    const count = document.createElement("p");
-    count.textContent = "books in this frame: " + result.books.length;
-    byId("analysis-result").replaceChildren(count, canvas, link);
+    session.lastView = { result, image };
+    renderAnalysis(session);
     status("analysis-status", "Provisional observations excluded from claim totals.");
+    if (session.end) return;
+    if (session.recaptureSource && session.recaptureSource !== frame.id) {
+      status("recapture-status", result.quality?.blurred
+        ? "Recapture saved and analyzed. The new view still looks blurred."
+        : "Recapture saved and analyzed.");
+      session.recaptureSource = null;
+    }
+    const recapture = !!result.quality?.blurred && performance.now() >= session.nextRecaptureAt;
+    if (recapture) {
+      session.nextRecaptureAt = performance.now() + 12000;
+      session.recaptureSource = frame.id;
+      status("recapture-status", "That view looks blurred. Hold the camera steady while I take another frame.");
+      scheduleCapture(session, 4000);
+    }
+    session.voice?.sendView({ type: "view", frame_id: frame.id, recapture });
   } catch (error) {
     if (current === session) status("analysis-status", "Frame analysis unavailable. " + error.message);
   }
+}
+
+function renderAnalysis(session) {
+  const { result, image } = session.lastView;
+  const frame = result.frame;
+  const canvas = document.createElement("canvas");
+  canvas.width = frame.width_px;
+  canvas.height = frame.height_px;
+  canvas.style.width = "100%";
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image, 0, 0);
+  ctx.strokeStyle = "#00ff64";
+  ctx.lineWidth = Math.max(2, canvas.width / 350);
+  const books = [...result.books].sort(({bbox_xyxy: a}, {bbox_xyxy: b}) =>
+    (a[0] + a[2]) - (b[0] + b[2]) || a[1] - b[1] || a[0] - b[0] || a[2] - b[2] || a[3] - b[3]
+  );
+  let visible = 0;
+  const fontSize = Math.max(21, canvas.width / 30);
+  ctx.font = `bold ${fontSize}px sans-serif`;
+  books.forEach(({ bbox_xyxy: box }, index) => {
+    const sameBox = candidate => candidate.every((value, i) => value === box[i]);
+    const excluded = result.excluded_books?.some(sameBox) || session.exclusions.some(row => row.frame_id === frame.id && sameBox(row.bbox_xyxy));
+    if (excluded) return;
+    visible++;
+    const [x1,y1,x2,y2] = box;
+    ctx.strokeRect(x1,y1,x2-x1,y2-y1);
+    const label = String(index + 1);
+    ctx.fillStyle = "#174331";
+    ctx.fillRect(x1, y1, ctx.measureText(label).width + 8, fontSize + 6);
+    ctx.fillStyle = "white";
+    ctx.fillText(label, x1 + 4, y1 + fontSize);
+  });
+  const link = document.createElement("a");
+  link.href = session.base + "/" + frame.frame_ref;
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.textContent = "Open evidence · " + new Date(frame.captured_at).toLocaleTimeString();
+  const count = document.createElement("p");
+  count.textContent = "books in this frame: " + visible;
+  byId("analysis-result").replaceChildren(count, canvas, link);
+}
+
+function guide(session, event) {
+  if (current !== session || session.end) return;
+  const target = event.purpose === "recapture" ? "recapture-status" : "correction-status";
+  status(target, event.message);
+  if (event.exclusion) {
+    session.exclusions.push(event.exclusion);
+    if (session.lastView) renderAnalysis(session);
+  }
+}
+
+function scheduleCapture(session, interval) {
+  clearTimeout(session.timer);
+  session.timer = setTimeout(() => capture(session), interval);
 }
 function capture(session) {
   if (!session || session.end || session.upload) return;
@@ -165,12 +217,14 @@ function lockSettings(locked) {
 byId("controls").addEventListener("submit", async event => {
   event.preventDefault();
   if (current) return;
-  const session = current = { analyzed: new Set() };
+  const session = current = { analyzed: new Set(), exclusions: [], nextRecaptureAt: 0 };
   lockSettings(true);
   byId("frames").replaceChildren();
   byId("analysis-result").replaceChildren();
   byId("item-pricing").replaceChildren();
   status("analysis-status", "");
+  status("recapture-status", "");
+  status("correction-status", "");
   byId("packet").hidden = byId("export").hidden = byId("measure").hidden = byId("retry").hidden = true;
   byId("measure-wall").hidden = true;
   byId("measure-shelving").hidden = true;
@@ -179,7 +233,7 @@ byId("controls").addEventListener("submit", async event => {
   status("voice-status", "");
   try {
     try {
-      session.voice = new SweepVoice(text => status("voice-status", text));
+      session.voice = new SweepVoice(text => status("voice-status", text), event => guide(session, event));
     } catch {
       status("voice-status", "Voice unavailable. This browser could not start audio.");
     }

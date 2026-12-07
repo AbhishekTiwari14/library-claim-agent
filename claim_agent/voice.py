@@ -1,8 +1,10 @@
 import asyncio
+import json
 import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from time import monotonic
 from uuid import UUID
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
@@ -10,7 +12,10 @@ from google import genai
 from google.genai import live, types
 from websockets.exceptions import InvalidMessage, InvalidStatus
 
+from .corrections import CLARIFY, parse_utterance, target_book
 from .live_diagnostics import parser_diagnostic
+from .models import BookExclusion, FrameBookBox
+from .reconciliation import live_excluded_boxes
 from .storage import Storage
 
 
@@ -23,10 +28,13 @@ async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
             base_url="https://generativelanguage.googleapis.com",
         ),
         response_modalities=[types.Modality.AUDIO],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
         system_instruction=(
             "You guide a spoken home library sweep. Answer the speaker's actual question briefly. "
             "You receive audio only. Do not claim to see, identify or value anything. "
-            "Guide the user to pan slowly across shelves, walls and floor in one pass."
+            "Guide the user to pan slowly across shelves, walls and floor in one pass. "
+            "Only the application can change inventory. Leave spoken exclude, confirm exclusion, and cancel exclusion commands to the application. "
+            "When the application sends a message to speak, read it exactly once without commentary."
         ),
         realtime_input_config=types.RealtimeInputConfig(
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
@@ -56,9 +64,136 @@ async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
         yield session
 
 
-async def send_microphone(socket: WebSocket, session: live.AsyncSession) -> None:
+class VoiceGuide:
+    def __init__(
+        self,
+        socket: WebSocket,
+        session: live.AsyncSession,
+        store: Storage,
+        sweep_id: UUID,
+    ):
+        self.socket, self.session, self.store, self.sweep_id = (
+            socket,
+            session,
+            store,
+            sweep_id,
+        )
+        self.view: dict | None = None
+        self.pending: tuple[UUID, FrameBookBox, float] | None = None
+        self.excluded: list[FrameBookBox] = []
+        self.last_recapture = -60.0
+
+    async def prompt(
+        self,
+        message: str,
+        *,
+        purpose: str,
+        exclusion: BookExclusion | None = None,
+        spoken: str | None = None,
+    ) -> None:
+        event = {"type": "guidance", "purpose": purpose, "message": message}
+        await self.socket.send_json(
+            {**event, "exclusion": exclusion.model_dump(mode="json")}
+            if exclusion
+            else event
+        )
+        await self.session.send_realtime_input(
+            text=f"Application message to speak exactly once: {spoken or message}"
+        )
+
+    def saved_view(self, frame_id: UUID) -> dict | None:
+        with self.store.connection() as db:
+            analysis = self.store.saved_analysis(db, self.sweep_id, frame_id)
+        if analysis:
+            analysis["excluded_books"] = live_excluded_boxes(
+                self.store, self.sweep_id, analysis
+            )
+        return analysis
+
+    async def update_view(self, text: str) -> None:
+        if len(text) > 512:
+            return
+        try:
+            event = json.loads(text)
+            if not isinstance(event, dict) or event.get("type") != "view":
+                return
+            frame_id = UUID(event["frame_id"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return
+        self.view = await asyncio.to_thread(self.saved_view, frame_id)
+        if (
+            self.view
+            and self.view.get("quality", {}).get("blurred")
+            and event.get("recapture") is True
+            and monotonic() - self.last_recapture >= 12
+        ):
+            self.last_recapture = monotonic()
+            await self.prompt(
+                "That view looks blurred. Hold the camera steady while I take another frame.",
+                purpose="recapture",
+            )
+
+    async def handle_transcript(self, transcript: str) -> None:
+        command = parse_utterance(transcript)
+        if command is None:
+            return
+        if command == "cancel":
+            self.pending = None
+            await self.prompt("Exclusion cancelled.", purpose="correction")
+            return
+        if command == "confirm":
+            pending, self.pending = self.pending, None
+            if pending is None or monotonic() > pending[2]:
+                await self.prompt(
+                    "There is no pending exclusion. Say which book to exclude first.",
+                    purpose="correction",
+                )
+                return
+            try:
+                exclusion = await asyncio.to_thread(
+                    self.store.confirm_book_exclusion,
+                    self.sweep_id,
+                    pending[0],
+                    pending[1],
+                )
+            except HTTPException:
+                await self.prompt(
+                    "The exclusion could not be saved for this sweep.",
+                    purpose="correction",
+                )
+                return
+            self.excluded.append(pending[1])
+            await self.prompt(
+                "Exclusion confirmed. I have marked that book for removal from the claim.",
+                purpose="correction",
+                exclusion=exclusion,
+            )
+            return
+        self.pending = None
+        target = target_book(self.view, command, self.excluded)
+        if target is None or self.view is None:
+            await self.prompt(CLARIFY, purpose="correction")
+            return
+        number, evidence = target
+        self.pending = (UUID(self.view["frame"]["id"]), evidence, monotonic() + 30)
+        await self.prompt(
+            f"Exclude book number {number} from the marked view? Say confirm exclusion or cancel exclusion.",
+            spoken=f"Should I exclude book number {number}? Please use the confirmation phrase shown on the screen.",
+            purpose="correction",
+        )
+
+
+async def send_microphone(
+    socket: WebSocket, session: live.AsyncSession, guide: VoiceGuide
+) -> None:
     while True:
-        pcm = await socket.receive_bytes()
+        message = await socket.receive()
+        if message["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(message.get("code", 1000))
+        if message.get("text") is not None:
+            await guide.update_view(message["text"])
+            continue
+        pcm = message.get("bytes")
         if not pcm or len(pcm) % 2 or len(pcm) > 32_000:
             raise ValueError("Invalid PCM chunk")
         await session.send_realtime_input(
@@ -66,13 +201,34 @@ async def send_microphone(socket: WebSocket, session: live.AsyncSession) -> None
         )
 
 
-async def receive_voice(socket: WebSocket, session: live.AsyncSession) -> None:
+async def receive_voice(
+    socket: WebSocket, session: live.AsyncSession, guide: VoiceGuide
+) -> None:
     # The SDK iterator ends after each turn. Keep listening for the user's next one.
+    transcript = ""
+    unfinished = False
     while True:
         async for message in session.receive():
             content = message.server_content
             if content is None:
                 continue
+            heard = content.input_transcription
+            if heard and heard.text:
+                chunk = heard.text
+                # Providers may send accumulating text or snippets from the same turn.
+                transcript = (
+                    chunk if chunk.startswith(transcript) else transcript + " " + chunk
+                )[:512]
+            if heard and heard.finished is False:
+                unfinished = True
+            explicit = heard is not None and heard.finished is True
+            if explicit or content.turn_complete:
+                finished, transcript = transcript, ""
+                # The configured model can omit the final flag for the entire turn.
+                # Turn completion then closes the utterance, except when marked unfinished.
+                if finished and (explicit or not unfinished):
+                    await guide.handle_transcript(finished)
+                unfinished = False
             if content.interrupted:
                 await socket.send_json({"type": "interrupted"})
                 continue  # An interruption can contain audio from the cancelled turn.
@@ -117,9 +273,10 @@ async def voice_connection(socket: WebSocket, store: Storage, sweep_id: UUID) ->
                 )
             )
             await socket.send_json({"type": "ready"})
+            guide = VoiceGuide(socket, session, store, sweep_id)
             tasks = [
-                asyncio.create_task(send_microphone(socket, session)),
-                asyncio.create_task(receive_voice(socket, session)),
+                asyncio.create_task(send_microphone(socket, session, guide)),
+                asyncio.create_task(receive_voice(socket, session, guide)),
             ]
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

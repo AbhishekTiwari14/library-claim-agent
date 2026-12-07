@@ -28,8 +28,9 @@ export class Playback {
 }
 
 export class SweepVoice {
-  constructor(status) {
+  constructor(status, guidance) {
     this.status = status;
+    this.guidance = guidance;
     this.closed = false;
     // Unlock output under the Start button's user gesture, before camera permission.
     this.context = new AudioContext({ sampleRate: 16000 });
@@ -65,9 +66,13 @@ export class SweepVoice {
           case "ready":
             this.ready = true;
             this.status("Voice connected. You can interrupt the guide.");
+            if (this.view) this.sendView(this.view);
             break;
           case "interrupted":
             this.playback.interrupt();
+            break;
+          case "guidance":
+            this.guidance(event);
             break;
           case "error":
             this.close(event.message);
@@ -78,6 +83,12 @@ export class SweepVoice {
       }
     };
     socket.onerror = socket.onclose = () => this.close("Voice disconnected. Camera capture continues.");
+  }
+  sendView(view) {
+    this.view = view;
+    if (this.ready && this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify(view));
+    }
   }
   async startMicrophone() {
     this.status("Allow microphone access for voice guidance.");

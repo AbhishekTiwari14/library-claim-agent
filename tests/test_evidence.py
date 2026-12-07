@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -47,53 +48,72 @@ def live_server(
     factory: str = "claim_agent.api:create_app",
     app_dir: str = ".",
 ) -> Iterator[httpx2.Client]:
-    with (root / "server.log").open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                factory,
-                "--factory",
-                "--app-dir",
-                app_dir,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ],
-            env={**os.environ, "LIBRARY_CLAIM_DATA": str(root / "storage")},
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                output = (root / "server.log").read_text(encoding="utf-8")
-                match = re.search(
-                    r"Uvicorn running on (http://127\.0\.0\.1:\d+)", output
-                )
-                if match:
-                    with httpx2.Client(base_url=match[1], trust_env=False) as client:
-                        yield client
+    log = root / "server.log"
+    log.write_text("", encoding="utf-8")
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            factory,
+            "--factory",
+            "--app-dir",
+            app_dir,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        env={**os.environ, "LIBRARY_CLAIM_DATA": str(root / "storage")},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    finished = Event()
+
+    def collect_log():
+        # Keep the log file handle in the test process. The Windows launcher
+        # can outlive its parent, but it only inherits the output pipe.
+        assert process.stdout is not None
+        with process.stdout:
+            for line in process.stdout:
+                if finished.is_set():
                     return
-                if process.poll() is not None:
-                    raise RuntimeError(output)
-                time.sleep(0.1)
-            raise TimeoutError("Uvicorn startup timed out")
-        finally:
+                with log.open("a", encoding="utf-8") as output:
+                    output.write(line)
+
+    reader = Thread(target=collect_log, daemon=True)
+    reader.start()
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            output = (root / "server.log").read_text(encoding="utf-8")
+            match = re.search(r"Uvicorn running on (http://127\.0\.0\.1:\d+)", output)
+            if match:
+                with httpx2.Client(base_url=match[1], trust_env=False) as client:
+                    yield client
+                return
+            if process.poll() is not None:
+                raise RuntimeError(output)
+            time.sleep(0.1)
+        raise TimeoutError("Uvicorn startup timed out")
+    finally:
+        finished.set()
+        if process.poll() is None:
+            if sys.platform == "win32":
+                # The virtualenv launcher can leave its Python child holding the log.
+                subprocess.run(
+                    ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
             if process.poll() is None:
-                if sys.platform == "win32":
-                    # The virtualenv launcher can leave its Python child holding the log.
-                    subprocess.run(
-                        ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
-                        capture_output=True,
-                        check=False,
-                        timeout=10,
-                    )
-                if process.poll() is None:
-                    process.terminate()
-            process.wait(timeout=10)
+                process.terminate()
+        process.wait(timeout=10)
+        reader.join(timeout=1)
 
 
 def export_restarted_fixture(root: Path) -> tuple[Path, bytes, dict]:

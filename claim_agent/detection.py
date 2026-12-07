@@ -9,6 +9,7 @@ from threading import Lock
 from time import perf_counter
 from uuid import UUID
 
+import cv2
 import numpy as np
 import onnxruntime as ort  # type: ignore[import-untyped]  # No typing metadata in the runtime wheel.
 from fastapi import HTTPException
@@ -41,6 +42,27 @@ ITEM_CLASSES = {
     72: "refrigerator",
     75: "vase",
 }
+
+
+def frame_quality(data: bytes) -> dict:
+    # Normalize resolution before evaluating high-frequency image detail.
+    with Image.open(BytesIO(data)) as source:
+        pixels = np.asarray(source.convert("L"))
+    scale = 480 / max(pixels.shape)
+    if scale < 1:
+        height, width = pixels.shape
+        pixels = cv2.resize(
+            pixels,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    score = float(cv2.Laplacian(pixels, cv2.CV_64F).var())
+    contrast = float(pixels.std())
+    return {
+        "blurred": contrast >= 18 and score < 220,
+        "sharpness": round(score, 2),
+        "contrast": round(contrast, 2),
+    }
 
 
 def detect_categories(data: bytes, classes: dict[int, str]) -> list[dict]:
@@ -110,7 +132,7 @@ class FrameAnalysis:
                     (str(frame_id),),
                 ).fetchone()
             prior = json.loads(cached["result"]) if cached else None
-            if prior is not None and "items" in prior:
+            if prior is not None and "items" in prior and "quality" in prior:
                 return prior
             data = self.store.evidence_bytes(sweep_id, frame)
             start = perf_counter()
@@ -118,7 +140,13 @@ class FrameAnalysis:
                 if prior is None:
                     books, items = detect_frame(data)
                 else:
-                    books, items = prior["books"], detect_categories(data, ITEM_CLASSES)
+                    books = prior["books"]
+                    items = (
+                        prior["items"]
+                        if "items" in prior
+                        else detect_categories(data, ITEM_CLASSES)
+                    )
+                quality = frame_quality(data)
             except Exception as exc:
                 logging.getLogger(__name__).exception(
                     "Detection failed for frame %s", frame.id
@@ -130,20 +158,22 @@ class FrameAnalysis:
                 "frame": frame.model_dump(mode="json"),
                 "books": books,
                 "items": items,
+                "quality": quality,
                 "provisional": True,
                 "detector": "YOLOv10n COCO",
                 "processing_ms": round((perf_counter() - start) * 1000, 1),
             }
             if prior is not None:
-                result = {
-                    **prior,
-                    "items": items,
-                    "item_backfill_ms": result["processing_ms"],
-                }
+                result = {**prior, "items": items, "quality": quality}
+                if "items" not in prior:
+                    result["item_backfill_ms"] = round(
+                        (perf_counter() - start) * 1000, 1
+                    )
             with self.store.connection(write=True) as db:
                 db.execute(
                     "INSERT INTO frame_analysis VALUES (?, ?) ON CONFLICT(frame_id) "
-                    "DO UPDATE SET result=excluded.result WHERE json_type(frame_analysis.result, '$.items') IS NULL",
+                    "DO UPDATE SET result=excluded.result "
+                    "WHERE json_type(frame_analysis.result, '$.items') IS NULL OR json_type(frame_analysis.result, '$.quality') IS NULL",
                     (str(frame_id), json.dumps(result)),
                 )
                 persisted = db.execute(

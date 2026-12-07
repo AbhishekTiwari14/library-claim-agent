@@ -4,15 +4,17 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from fastapi import HTTPException
 
 from .measurement import NO_REFERENCE
 from .models import (
     Book,
+    BookExclusion,
     BookObservation,
     CaptureEnd,
     Frame,
@@ -59,6 +61,10 @@ class Storage:
                 );
                 CREATE TABLE IF NOT EXISTS frame_analysis (
                     frame_id TEXT PRIMARY KEY REFERENCES frames(id), result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS book_exclusions (
+                    id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL, frame_ref TEXT NOT NULL, result TEXT NOT NULL,
+                    FOREIGN KEY(sweep_id, frame_ref) REFERENCES frames(sweep_id, frame_ref)
                 );
                 CREATE TABLE IF NOT EXISTS capture_ends (
                     sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id),
@@ -237,6 +243,68 @@ class Storage:
             "SELECT result FROM reconciliations WHERE sweep_id = ?", (str(sweep_id),)
         ).fetchone()
         return Reconciliation.model_validate_json(row["result"]) if row else None
+
+    @staticmethod
+    def saved_analysis(
+        db: sqlite3.Connection, sweep_id: UUID, frame_id: UUID
+    ) -> dict | None:
+        row = db.execute(
+            "SELECT result FROM frame_analysis JOIN frames ON frame_analysis.frame_id=frames.id "
+            "WHERE frames.sweep_id=? AND frames.id=?",
+            (str(sweep_id), str(frame_id)),
+        ).fetchone()
+        return json.loads(row["result"]) if row else None
+
+    @staticmethod
+    def exclusions(db: sqlite3.Connection, sweep_id: UUID) -> list[BookExclusion]:
+        return [
+            BookExclusion.model_validate_json(row["result"])
+            for row in db.execute(
+                "SELECT result FROM book_exclusions WHERE sweep_id=? ORDER BY rowid",
+                (str(sweep_id),),
+            )
+        ]
+
+    def confirm_book_exclusion(
+        self, sweep_id: UUID, frame_id: UUID, evidence: FrameBookBox
+    ) -> BookExclusion:
+        with self.connection(write=True) as db:
+            self.sweep_row(db, sweep_id)
+            self.require_open(db, sweep_id)
+            analysis = self.saved_analysis(db, sweep_id, frame_id)
+            if (
+                analysis is None
+                or analysis["frame"]["frame_ref"] != evidence.frame_ref
+                or not any(
+                    tuple(box["bbox_xyxy"]) == evidence.bbox_xyxy
+                    for box in analysis["books"]
+                )
+            ):
+                raise HTTPException(
+                    409, "The target no longer matches an analyzed book observation."
+                )
+            key = uuid5(frame_id, f"spoken-exclusion:{evidence.bbox_xyxy}")
+            prior = db.execute(
+                "SELECT result FROM book_exclusions WHERE id=?", (str(key),)
+            ).fetchone()
+            if prior:
+                return BookExclusion.model_validate_json(prior["result"])
+            exclusion = BookExclusion(
+                **evidence.model_dump(),
+                id=key,
+                frame_id=frame_id,
+                confirmed_at=datetime.now(UTC),
+            )
+            db.execute(
+                "INSERT INTO book_exclusions VALUES (?, ?, ?, ?)",
+                (
+                    str(key),
+                    str(sweep_id),
+                    exclusion.frame_ref,
+                    exclusion.model_dump_json(),
+                ),
+            )
+            return exclusion
 
     def reconciliation_inputs(
         self, sweep_id: UUID
@@ -528,6 +596,7 @@ class Storage:
                 )
             }
             items = self.items(db, sweep_id)
+            exclusions = self.exclusions(db, sweep_id)
             item_reviews = self.tracking_reviews(db, sweep_id) or []
             geometry = db.execute(
                 "SELECT * FROM room_geometry WHERE sweep_id=?", key
@@ -651,6 +720,7 @@ class Storage:
                 duration_s=end["duration_s"] if end else None,
             ),
             frames=frames,
+            book_exclusions=exclusions,
             room=room,
             books=books,
             items=items,

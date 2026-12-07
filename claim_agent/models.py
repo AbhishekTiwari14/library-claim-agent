@@ -56,6 +56,13 @@ class FrameBookBox(BaseModel):
     bbox_xyxy: tuple[int, int, int, int]
 
 
+class BookExclusion(FrameBookBox):
+    id: UUID
+    frame_id: UUID
+    confirmed_at: AwareDatetime
+    method: Literal["spoken_confirmation"] = "spoken_confirmation"
+
+
 class SpineReading(FrameBookBox):
     read_bbox_xyxy: tuple[int, int, int, int]
     rotation_degrees: Literal[0, 90, 270]
@@ -340,3 +347,6 @@ class Packet(BaseModel):
     totals: Totals
     review_queue: list[Review]
     frames: list[Frame]
+    book_exclusions: list[BookExclusion] = Field(
+        default_factory=list, exclude_if=lambda exclusions: not exclusions
+    )

@@ -411,6 +411,22 @@ class BrowserCaptureTest(unittest.TestCase):
         page = self.page
         page.evaluate("""() => {
           window.startedAudio = 0; window.stoppedAudio = 0;
+          navigator.mediaDevices.getUserMedia = async constraints => {
+            if (!constraints.video) {
+              const source = window.fixtureMicrophone = new AudioContext();
+              await source.resume();
+              const destination = source.createMediaStreamDestination();
+              const tone = source.createOscillator();
+              tone.connect(destination);
+              tone.start();
+              return destination.stream;
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = 320; canvas.height = 240;
+            const context = canvas.getContext('2d');
+            setInterval(() => context.fillRect(0, 0, canvas.width, canvas.height), 100);
+            return canvas.captureStream(10);
+          };
           for (const [method, counter] of [['start', 'startedAudio'], ['stop', 'stoppedAudio']]) {
             const original = AudioBufferSourceNode.prototype[method];
             AudioBufferSourceNode.prototype[method] = function(...args) {
@@ -438,8 +454,15 @@ class BrowserCaptureTest(unittest.TestCase):
 
         page.route_web_socket("**/voice", mock_voice)
         page.get_by_role("button", name="Start sweep").click()
-        expect(page.locator("#voice-status")).to_contain_text("Voice connected")
+        expect(page.locator("#voice-status")).to_contain_text(
+            "Voice connected", timeout=15000
+        )
         page.wait_for_function("startedAudio === 2")
+        for _ in range(120):
+            if any(len(chunk) == 1024 for chunk in microphone):
+                break
+            page.wait_for_timeout(50)
+        self.assertTrue(any(len(chunk) == 1024 for chunk in microphone))
         sockets[0].send('{"type":"interrupted"}')
         page.wait_for_function("stoppedAudio === 2")
         # Leave audio queued through the frame check and the click on End sweep.

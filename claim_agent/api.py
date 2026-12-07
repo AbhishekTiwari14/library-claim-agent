@@ -46,7 +46,7 @@ from .models import (
 from .ocr import identify_spines
 from .packet import report_html
 from .pricing import price_sweep
-from .reconciliation import reconcile_sweep
+from .reconciliation import live_excluded_boxes, reconcile_sweep
 from .shelving import measure_shelving
 from .storage import Storage
 from .voice import voice_connection
@@ -63,7 +63,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post(base + "/analysis/{frame_id}")
     def analyze_frame(sweep_id: UUID, frame_id: UUID) -> dict:
-        return analysis.analyze(sweep_id, frame_id)
+        result = analysis.analyze(sweep_id, frame_id)
+        return {
+            **result,
+            "excluded_books": live_excluded_boxes(store, sweep_id, result),
+        }
 
     @app.post(base + "/reconcile")
     def reconcile(sweep_id: UUID) -> Reconciliation:

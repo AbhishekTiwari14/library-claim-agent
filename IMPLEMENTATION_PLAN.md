@@ -46,15 +46,17 @@ Verified with seven application tests, including a two-process restart, relocati
 - [x] Verify the selected real-time voice API with a minimal test (Windows SDK setup and Android greeting and spoken reply).
 - [x] Implement start/stop sweep and country/currency confirmation against the M2 API.
 - [ ] Add voice guidance for slow down, move closer, glare/blur and missed shelf.
+- [x] Verify blur guidance and same-sweep recapture through Chrome with a simulated voice provider.
 - [x] Support spoken interruption of current playback.
-- [ ] Apply spoken inventory corrections to the corresponding items.
+- [x] Verify one confirmation-based spoken book exclusion from Chrome through the ZIP with a simulated provider.
+- [ ] Repeat blur recapture and a spoken exclusion on the Android handset.
 - [x] Verify Android voice and saved-frame retrieval on OnePlus Nord CE5 (CPH2717), sweep `eb15ab6e-b856-4c77-a059-eaf579673c0b`.
 - [ ] Stream inventory/status updates to the UI.
 - [ ] Keep capture usable if downstream analysis is slow.
 
 **Exit condition:** one continuous sweep can be performed with audible agent interaction and visible live updates.
 
-The Android handset check passed. The user heard the greeting, interrupted it mid-sentence, heard a reply that answered the question, and opened both evidence links they checked. Benchmark frame retrieval was independently verified against the original saved bytes. Inventory corrections, scene-aware guidance and live inventory remain open.
+The earlier Android handset check passed for the greeting, an interruption, a spoken reply and both saved evidence links. Chrome and the Windows provider replay now cover blur guidance and one confirmed exclusion. The corresponding Android test remains open.
 
 ### M4 — Frame quality, detection and reconciliation (about 2.5 hours)
 - [ ] Sample frames at a practical rate; increase sampling when needed.

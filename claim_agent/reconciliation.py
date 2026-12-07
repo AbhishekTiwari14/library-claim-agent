@@ -98,6 +98,50 @@ def iou(a: Box, b: Box) -> float:
     return intersection / union
 
 
+def live_excluded_boxes(store: Storage, sweep_id: UUID, analysis: dict) -> list[Box]:
+    with store.connection() as db:
+        exclusions = store.exclusions(db, sweep_id)
+        sources = [
+            store.find_frame(db, sweep_id, exclusion.frame_ref)
+            for exclusion in exclusions
+        ]
+    if not exclusions or not analysis["books"]:
+        return []
+    frame = Frame.model_validate(analysis["frame"])
+    boxes: list[Box] = [
+        FrameBookBox(frame_ref=frame.frame_ref, bbox_xyxy=book["bbox_xyxy"]).bbox_xyxy
+        for book in analysis["books"]
+    ]
+    current = None
+    hidden = []
+    for exclusion, source in zip(exclusions, sources, strict=True):
+        box = exclusion.bbox_xyxy
+        if source.sha256 == frame.sha256 and box in boxes:
+            hidden.append(box)
+            continue
+        if current is None:
+            data = store.evidence_bytes(sweep_id, frame)
+            current = ShelfView(frame, data, thumbnail(data), boxes)
+        source_data = store.evidence_bytes(sweep_id, source)
+        previous = ShelfView(source, source_data, thumbnail(source_data), [box])
+        projection = project_tracks(previous, current, [box])
+        if projection is None:
+            continue
+        (projected,), aligned = projection
+        matches = [
+            (score, candidate)
+            for candidate in boxes
+            if (score := iou(projected, candidate)) >= 0.30
+        ]
+        if len(matches) == 1:
+            overlap, candidate = matches[0]
+            if overlap >= 0.50 and (
+                aligned is None or aligned.supports_link(box, candidate)
+            ):
+                hidden.append(candidate)
+    return hidden
+
+
 def review(frame: Frame, index: int, evidence: FrameBookBox, reason: str) -> Review:
     return Review(
         ref_id=uuid5(frame.id, f"review:{index}"), reason=reason, evidence=evidence
@@ -189,7 +233,23 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
             tracks.extend(new_tracks)
             anchor = view
 
-    books = [track.book for track in tracks]
+    with store.connection() as db:
+        exclusions = store.exclusions(db, sweep_id)
+    excluded_ids = set()
+    for exclusion in exclusions:
+        evidence = FrameBookBox(
+            frame_ref=exclusion.frame_ref, bbox_xyxy=exclusion.bbox_xyxy
+        )
+        linked = [
+            track.book.id for track in tracks if evidence in track.book.observations
+        ]
+        if len(linked) == 1:
+            excluded_ids.add(linked[0])
+            reason = "Book excluded by spoken confirmation."
+        else:
+            reason = "Spoken exclusion saved, but the marked observation could not be linked to one inventory book."
+        reviews.append(Review(ref_id=exclusion.id, reason=reason, evidence=evidence))
+    books = [track.book for track in tracks if track.book.id not in excluded_ids]
     reviews.extend(Review(ref_id=book.id, reason=UNIDENTIFIED) for book in books)
     return store.publish_reconciliation(
         sweep_id, Reconciliation(books=books, review_queue=reviews)

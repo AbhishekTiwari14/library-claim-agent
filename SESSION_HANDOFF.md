@@ -3,6 +3,30 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Live blur recapture and spoken exclusions
+
+Saved frames now carry a blur clue based on the variance of a Laplacian on grayscale at a maximum edge of 480 px. The first frame of the saved five-book desk pilot scored 179.68 with contrast 74.28, and the other ten scored 282.65–598.44. The desk starting thresholds are sharpness below 220 and grayscale standard deviation at least 18. The client moves the next capture to four seconds after the blur cue and throttles repeated cues to at most one per 12 seconds. Both source and follow-up stay saved, and the detected blur is a recapture cue for this setup.
+
+The latest analyzed view numbers the books. The voice route accepts a directional or numbered exclusion and asks which number when the candidates' horizontal centres are too close. It saves only after a separate spoken confirmation. The correction is keyed to the acknowledged frame and exact detector box. Reconciliation keeps the raw observation and removes the one inventory track it supports. The ZIP records the correction and its evidence even when tracking cannot uniquely resolve it. Raw input transcriptions are used in memory; the export stores the selection and confirmation time.
+
+Chrome with a simulated provider played nonzero PCM from its guidance path. It saved and analyzed the early follow-up in the same synthetic sweep. The ambiguous left request prompted clarification at five books. Choosing a number and sending an unfinished transcript left the count at five. A confirmed exclusion changed the visible count to four, including the repeated view. The normal End sweep ZIP counted four books, kept the original evidence bytes and recorded one exclusion.
+
+The Windows replay used the real Gemini route, original pilot snapshots in isolated storage and locally synthesized speech. It received greeting PCM and blur-guidance PCM. Diagnostics showed that the configured Gemini model can omit `Transcription.finished`; the app then uses the turn-complete boundary only for text with no explicit unfinished flag. One updated attempt persisted the correction but hit the HTTP client's short reconciliation timeout. Another timed out awaiting confirmation. The final run received the confirmation prompt, saved its exclusion and verified the ZIP. That replay had one reconciled candidate before exclusion, so the exported count was zero. The real detector's sparse output is recorded separately from the five staged proposals. The earlier Android voice/capture result stands. `adb devices` listed no handset for this run, so neither new behavior was verified on Android. [Windows replay ZIP](data/desk-live-voice/real-provider-replay.zip)
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_live_guidance.py -v
+.venv\Scripts\python.exe data\desk-live-voice\check_real_voice.py
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/voice.js
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All 57 tests passed in 126.858 seconds on the final run. Earlier full runs exposed a fake microphone startup race and a Windows log-file cleanup lock. The interruption fixture now uses a local tone through the browser audio worklet, and the test harness keeps its log file handle out of the Uvicorn process. Ruff lint and formatting, mypy, JavaScript syntax and staged whitespace checks passed.
+
 ## Calibrated shelf run and shelved wall area
 
 After End sweep, **Measure shelving** reuses a wall calibration on its exact saved frame. The operator marks two horizontal endpoints per shelf level, two opposite corners per rectangular footprint, and confirms the marks lie on the wall plane. The app retains each wall slot, source frame, reference, selected points, method and measured spans. Shelf run adds the horizontal span of each physical shelf once. Endpoint pairs at the same level and within 2 cm at both span ends count once. Ambiguous same-level overlaps go to review. Wall coverage is the union of the marked rectangles after perspective correction. Across-wall totals cover the annotated walls, and the app requires confirmed adjacency to combine two walls. Changing the calibration invalidates the corresponding saved estimates.
