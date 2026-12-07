@@ -114,3 +114,9 @@ Existing appraisal flags, collectible text markers and verified offers at or abo
 ## D-017 — Deterministic final summary and spoken readback
 
 After End sweep finishes downstream stages, `GET /api/sweeps/{sweep_id}/summary` generates a deterministic spoken summary strictly from the validated `Packet` (`totals`, `room`, `items`, `review_queue`), explicitly stating excluded lines and unmeasured/unknown room or shelf dimensions. When a server Gemini key is configured, `WS /api/sweeps/{sweep_id}/summary-voice` streams 24 kHz PCM playback of that exact summary over the same origin (`wss://` over Tailscale Serve), while unkeyed runs keep the written summary visible without blocking packet download.
+
+## D-018 — Reject isolated-anchor fallback after measured evaluation on `0c12e6c4`
+
+**Status:** Experiment rejected and reverted
+**Observation:** In sweep `0c12e6c4-4f59-4c08-9b04-5a14e8f0ae30`, the initial detection-positive frame `F04` (`365a8b46`) had zero aligned follow-up frames and exported 2 false-positive boxes. A fallback (commit `43d5438`) that re-anchored on the subsequent view with the most aligned peers (`F08`, 6 peers) passed synthetic tests but increased false-positive inventory lines on `0c12e6c4` from 2 to 3 (`F08#1`, `F08#2`, `F09#1`, all multi-book YOLOv10n proposals) without recovering any correct physical book.
+**Decision:** Reverted the anchor fallback and kept sequential single-anchor reconciliation (`reconcile_sweep`). Do not retain reconciliation heuristics whose real-sweep evaluation increases false positives without true-positive gain. Keep `Cache-Control: no-store` on HTML/static UI assets and capture timing instrumentation (`4.0 s` / `2.5 s`) so live sweeps capture denser overlapping close-ups.

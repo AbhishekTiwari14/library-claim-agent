@@ -203,114 +203,15 @@ def admission_candidates(
     return candidates, reviews
 
 
-@dataclass
-class AdmittedView:
-    frame: Frame
-    admitted: list[tuple[int, FrameBookBox]]
-    view: ShelfView
-
-
-def unaligned_reviews(item: AdmittedView) -> list[Review]:
-    return [
-        review(
-            item.frame,
-            index,
-            box,
-            "Frame overlap could not be verified. Confirm whether this is an existing or additional book.",
-        )
-        for index, box in item.admitted
-    ]
-
-
-def reconcile_from(
-    views: list[AdmittedView], start_index: int
-) -> tuple[list[Track], list[Review], int]:
-    tracks: list[Track] = []
-    reviews: list[Review] = []
-    for skipped in views[:start_index]:
-        reviews.extend(unaligned_reviews(skipped))
-
-    anchor: ShelfView | None = None
-    aligned_views = 0
-    for item in views[start_index:]:
-        projected: list[Box] = []
-        aligned = None
-        if anchor is not None:
-            projection = project_tracks(
-                anchor, item.view, [track.box for track in tracks]
-            )
-            if projection is None:
-                reviews.extend(unaligned_reviews(item))
-                continue
-            projected, aligned = projection
-            aligned_views += 1
-
-        # Form all candidate sets before updating tracks so two observations
-        # in one frame can never claim the same existing inventory line.
-        candidates = [
-            [
-                (i, overlap)
-                for i, prior in enumerate(projected)
-                if (overlap := iou(box.bbox_xyxy, prior)) >= 0.30
-            ]
-            for _, box in item.admitted
-        ]
-        claims = Counter(i for matches in candidates for i, _ in matches)
-        updates: dict[int, Box] = {}
-        new_tracks = []
-        for (index, box), matches in zip(item.admitted, candidates, strict=True):
-            if not matches and (aligned is None or aligned.supports_new(box.bbox_xyxy)):
-                book = Book(
-                    id=uuid5(item.frame.id, f"book:{index}"),
-                    frame_ref=item.frame.frame_ref,
-                    status="unidentified",
-                    observations=[box],
-                )
-                new_tracks.append(Track(book, box.bbox_xyxy, item.view))
-            elif (
-                len(matches) == 1
-                and matches[0][1] >= 0.50
-                and claims[matches[0][0]] == 1
-                and (
-                    aligned is None
-                    or aligned.supports_link(tracks[matches[0][0]].box, box.bbox_xyxy)
-                )
-                and anchor is not None
-                and corroborate_link(
-                    tracks[matches[0][0]], anchor, item.view, box.bbox_xyxy
-                )
-            ):
-                track = tracks[matches[0][0]]
-                track.book.observations.append(box)
-                track.last_seen = item.view
-                updates[matches[0][0]] = box.bbox_xyxy
-            else:
-                reviews.append(
-                    review(
-                        item.frame,
-                        index,
-                        box,
-                        "Ambiguous cross-frame match. Confirm whether this observation belongs to an existing or additional book.",
-                    )
-                )
-        if updates or new_tracks:
-            for i, (track, projected_box) in enumerate(
-                zip(tracks, projected, strict=True)
-            ):
-                track.box = updates.get(i, projected_box)
-            tracks.extend(new_tracks)
-            anchor = item.view
-    return tracks, reviews, aligned_views
-
-
 def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
     inputs = store.reconciliation_inputs(sweep_id)
     if isinstance(inputs, Reconciliation):
         return inputs
 
-    prepared: list[AdmittedView] = []
+    tracks: list[Track] = []
     duplicate_targets: dict[str, dict[Box, Box]] = {}
     reviews: list[Review] = []
+    anchor: ShelfView | None = None
     for frame, observations in inputs:
         if not observations:
             continue
@@ -327,30 +228,76 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
         view = ShelfView(
             frame, data, thumbnail(data), [box.bbox_xyxy for _, box in admitted]
         )
-        prepared.append(AdmittedView(frame, admitted, view))
-
-    tracks, pass_reviews, aligned_views = reconcile_from(prepared, 0)
-    if len(prepared) > 1 and aligned_views == 0:
-        # An isolated initial anchor with zero follow-up alignments freezes the rest
-        # of the sweep. Retry from the subsequent view with the most aligned peers.
-        best_index = None
-        best_count = 0
-        for index in range(1, len(prepared)):
-            count = sum(
-                project_tracks(
-                    prepared[index].view,
-                    prepared[peer].view,
-                    prepared[index].view.boxes,
+        projected: list[Box] = []
+        aligned = None
+        if anchor is not None:
+            projection = project_tracks(anchor, view, [track.box for track in tracks])
+            if projection is None:
+                reviews.extend(
+                    review(
+                        frame,
+                        index,
+                        box,
+                        "Frame overlap could not be verified. Confirm whether this is an existing or additional book.",
+                    )
+                    for index, box in admitted
                 )
-                is not None
-                for peer in range(index + 1, len(prepared))
-            )
-            if count > best_count:
-                best_count = count
-                best_index = index
-        if best_index is not None:
-            tracks, pass_reviews, _ = reconcile_from(prepared, best_index)
-    reviews.extend(pass_reviews)
+                continue
+            projected, aligned = projection
+
+        # Form all candidate sets before updating tracks so two observations
+        # in one frame can never claim the same existing inventory line.
+        candidates = [
+            [
+                (i, overlap)
+                for i, prior in enumerate(projected)
+                if (overlap := iou(box.bbox_xyxy, prior)) >= 0.30
+            ]
+            for _, box in admitted
+        ]
+        claims = Counter(i for matches in candidates for i, _ in matches)
+        updates: dict[int, Box] = {}
+        new_tracks = []
+        for (index, box), matches in zip(admitted, candidates, strict=True):
+            if not matches and (aligned is None or aligned.supports_new(box.bbox_xyxy)):
+                book = Book(
+                    id=uuid5(frame.id, f"book:{index}"),
+                    frame_ref=frame.frame_ref,
+                    status="unidentified",
+                    observations=[box],
+                )
+                new_tracks.append(Track(book, box.bbox_xyxy, view))
+            elif (
+                len(matches) == 1
+                and matches[0][1] >= 0.50
+                and claims[matches[0][0]] == 1
+                and (
+                    aligned is None
+                    or aligned.supports_link(tracks[matches[0][0]].box, box.bbox_xyxy)
+                )
+                and anchor is not None
+                and corroborate_link(tracks[matches[0][0]], anchor, view, box.bbox_xyxy)
+            ):
+                track = tracks[matches[0][0]]
+                track.book.observations.append(box)
+                track.last_seen = view
+                updates[matches[0][0]] = box.bbox_xyxy
+            else:
+                reviews.append(
+                    review(
+                        frame,
+                        index,
+                        box,
+                        "Ambiguous cross-frame match. Confirm whether this observation belongs to an existing or additional book.",
+                    )
+                )
+        if updates or new_tracks:
+            for i, (track, projected_box) in enumerate(
+                zip(tracks, projected, strict=True)
+            ):
+                track.box = updates.get(i, projected_box)
+            tracks.extend(new_tracks)
+            anchor = view
 
     with store.connection() as db:
         exclusions = store.exclusions(db, sweep_id)
