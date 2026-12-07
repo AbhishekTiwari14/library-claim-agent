@@ -62,7 +62,9 @@ The matcher checks overlap using translation or a local visual-feature affine fi
 
 ## Non-book inventory
 
-After End sweep, the existing local COCO detector checks the first saved frame for supported household categories. The packet and HTML report link each item to that original frame. The JSON also contains its original-pixel box and detector confidence. This slice scans one frame per sweep. Non-book cross-frame tracking and valuations are open.
+After End sweep, the existing local COCO detector checks the first saved frame for supported household categories. The packet and HTML report link each item to that original frame. The JSON also contains its original-pixel box and detector confidence. This slice scans one frame per sweep. Non-book cross-frame tracking remains open.
+
+For an India/INR sweep, inspect the saved crop of a detected cup. Use **Confirm plain white ceramic mug and check prices** only if the item fits that description. The app uses two comparable new, single-unit listings from IKEA India to compute a category range. API callers can submit the same profile to `POST /api/sweeps/{sweep_id}/items/{item_id}/value` and optionally supply `ikea_article_number` for a verified captured model. Exact pricing requires a matching article listing. The packet stores the product-page price and offer details, and the range excludes delivery. A failed or ambiguous lookup leaves the item unpriced with a review reason and the ZIP stays available.
 
 To record visible artwork, call `POST /api/sweeps/{sweep_id}/items/artwork` with `frame_ref`, `bbox_xyxy` (`[left, top, right, bottom]` in original pixels), and `category` (`artwork` or `portrait`). The item enters appraisal by default. Send `print_confirmed: true` only when the user explicitly confirms it is a print. Reuse the frame and box to update the same item. A confirmed print remains unpriced in this slice.
 

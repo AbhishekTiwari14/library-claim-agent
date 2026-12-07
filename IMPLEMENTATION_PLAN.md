@@ -101,7 +101,8 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 - [ ] Retrieve local prices for same 10 books in second country.
 - [ ] Route rare/signed/antiquarian books to appraisal.
 - [x] Route user-recorded artwork and portraits to appraisal until a print is explicitly confirmed.
-- [ ] Retrieve source-backed exact or range values for eligible non-book items.
+- [x] Verify a sourced India/INR non-book range using two comparable mug listings and export it through the browser flow.
+- [ ] Evaluate exact and range pricing coverage across the eligible non-book inventory.
 - [ ] Compare 15 books with hand-checked prices.
 
 **Exit condition:** every included value has provenance and price evaluation is recorded.

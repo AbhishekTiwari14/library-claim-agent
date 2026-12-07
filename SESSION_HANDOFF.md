@@ -3,6 +3,29 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## India/INR non-book valuation
+
+Desktop Chrome completed End sweep on an isolated public-photo fixture. YOLOv10n detected a cup and a table. The operator confirmed the visible cup as a plain white ceramic mug, and the app retrieved two new single-unit listings from IKEA India at about 06:46 IST on 7 December 2026. Both were comparable everyday white porcelain drinking mugs. IKEA 365+ (24 cl) was **INR 129.00** and OFANTLIGT (31 cl) was **INR 399.00**. The range covers the listed mug prices before delivery. The pages reported in-stock status in the India product markup. Local postcode stock and delivery were not checked. The browser valuation request took 4,454.09 ms, with zero provider cost. [IKEA 365+](https://www.ikea.com/in/en/p/ikea-365-mug-white-00282943/) · [OFANTLIGT](https://www.ikea.com/in/en/p/ofantligt-mug-white-20319021/)
+
+The ZIP retained each offer's seller, URL, retrieval timestamp, currency, new condition and match basis. It reported a non-book subtotal of INR 129.00–399.00. The mug's brand/model, material field and dimensions remained null. The table stayed unpriced and out of the subtotal. The browser opened the cup's evidence link from the extracted report and the ZIP frame matched the uploaded bytes. The desk remote was also replayed through the API and stayed unpriced because its compatibility and model could not be verified. [Valued ZIP](data/non-book-valuation/browser-mug-valued.zip) · [Unpriced remote ZIP](data/non-book-valuation/remote-unpriced.zip)
+
+Fixture image “A white mug filled with warm coffee” by Shixart1985 (Nenad Stojković), resized and re-encoded for this development check, CC BY 2.0. [Original photo](https://commons.wikimedia.org/wiki/File:A_white_mug_filled_with_warm_coffee.jpg) · [License](https://creativecommons.org/licenses/by/2.0/)
+
+The exact path is fixture-tested against a matching confirmed article number. Unknown articles, fewer than two comparables and lookup failures leave null amounts with a review reason. The packet computes both totals from accepted offer metadata and excludes appraisal items. A failed lookup followed by export passed. The only live category profile checked in this slice is a plain white ceramic mug.
+
+```powershell
+.venv\Scripts\python.exe data\non-book-valuation\verify_browser.py
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_item_pricing.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All four focused tests passed in 1.324 seconds. The full suite passed all 42 tests in 67.831 seconds. Ruff lint and formatting, mypy, JavaScript syntax and staged whitespace checks passed.
+
 ## Non-book inventory and appraisal
 
 End sweep runs local YOLOv10n on the earliest saved frame using the existing 640 × 640 input and a 0.25 confidence threshold. The non-book allowlist covers common COCO household categories. SQLite stores stable IDs keyed to the frame, category and box. The JSON keeps original-pixel coordinates and confidence, the HTML links to the saved frame, and unpriced items are excluded from financial totals. One-frame scope limits duplicates across views and can miss objects shown later.

@@ -37,11 +37,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch(url: str, deadline: float) -> str:
+def fetch(url: str, deadline: float, *, hosts: set[str] | None = None) -> str:
     parts = urlsplit(url)
     if (
         parts.scheme != "https"
-        or parts.hostname not in HOSTS
+        or parts.hostname not in (hosts if hosts is not None else HOSTS)
         or parts.username is not None
         or parts.port is not None
     ):
@@ -50,7 +50,7 @@ def fetch(url: str, deadline: float) -> str:
     if remaining <= 0:
         raise TimeoutError("Pricing time limit reached")
     request = Request(
-        url, headers={"User-Agent": "LibraryClaimAgent/1.0 (book price lookup)"}
+        url, headers={"User-Agent": "LibraryClaimAgent/1.0 (price lookup)"}
     )
     with build_opener(NoRedirect()).open(
         request, timeout=min(5.0, remaining)

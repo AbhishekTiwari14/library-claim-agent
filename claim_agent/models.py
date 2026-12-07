@@ -131,6 +131,18 @@ class Price(PriceSource):
 class PriceRange(PriceSource):
     low: float | None = None
     high: float | None = None
+    offers: list[Price] = Field(default_factory=list)
+
+
+class ItemValuationEvidence(Input):
+    profile: Literal["plain white ceramic mug"]
+    ikea_article_number: (
+        Annotated[
+            str,
+            StringConstraints(pattern=r"^(?:[0-9]{8}|[0-9]{3}\.[0-9]{3}\.[0-9]{2})$"),
+        ]
+        | None
+    ) = None
 
 
 class Book(BaseModel):
@@ -180,6 +192,8 @@ class Item(BaseModel):
     bbox_xyxy: tuple[int, int, int, int] | None = None
     category_source: Literal["YOLOv10n COCO", "user"] | None = None
     print_confirmed: bool | None = None
+    valuation_evidence: ItemValuationEvidence | None = None
+    valuation_review: str | None = None
 
 
 ART_CATEGORIES = {"artwork", "portrait"}

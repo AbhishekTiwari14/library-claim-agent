@@ -24,20 +24,44 @@ def accepted_price(price: Price, currency: str, market: str, condition: str) -> 
     )
 
 
+def item_offer_bounds(
+    offers: list[Price], currency: str, market: str, count: int
+) -> tuple[Decimal, Decimal] | None:
+    if (
+        len(offers) != count
+        or len({offer.url for offer in offers}) != count
+        or any(not accepted_price(offer, currency, market, "new") for offer in offers)
+    ):
+        return None
+    prices = [Decimal(str(offer.amount)) for offer in offers]
+    return min(prices), max(prices)
+
+
+def item_bounds(
+    item: Item, currency: str, market: str
+) -> tuple[Decimal, Decimal] | None:
+    if item.status not in {"priced", "range"} or (
+        item.category in ART_CATEGORIES and item.print_confirmed is not True
+    ):
+        return None
+    cost = item.replacement_cost
+    expected = item_offer_bounds(
+        cost.offers, currency, market, 1 if item.status == "priced" else 2
+    )
+    if expected is None or cost.low is None or cost.high is None:
+        return None
+    if expected == (Decimal(str(cost.low)), Decimal(str(cost.high))):
+        return expected
+    return None
+
+
 def calculate_totals(
     books: list[Book], items: list[Item], *, currency: str, market: str
 ) -> Totals:
     ordinary = [book for book in books if book.status == "identified"]
-    ranges = []
-    for item in items:
-        cost = item.replacement_cost
-        if (
-            item.status in {"priced", "range"}
-            and (item.category not in ART_CATEGORIES or item.print_confirmed is True)
-            and cost.low is not None
-            and cost.high is not None
-        ):
-            ranges.append((cost.low, cost.high))
+    ranges = [
+        bounds for item in items if (bounds := item_bounds(item, currency, market))
+    ]
     replacement, used = [], []
     included_books = 0
     for book in ordinary:
@@ -54,8 +78,8 @@ def calculate_totals(
         books_unidentified=sum(b.status == "unidentified" for b in books),
         books_replacement_cost=float(sum(replacement)),
         books_used_value=float(sum(used)),
-        items_replacement_cost_low=sum(low for low, high in ranges),
-        items_replacement_cost_high=sum(high for low, high in ranges),
+        items_replacement_cost_low=float(sum(low for low, _ in ranges)),
+        items_replacement_cost_high=float(sum(high for _, high in ranges)),
         excluded_from_totals=len(books) + len(items) - included_books - len(ranges),
     )
 
@@ -86,6 +110,29 @@ def spine_cell(book: Book) -> str:
         f"<br>Manual planar calibration ({measurement.confidence} confidence)"
         f'<br><a href="{escape(measurement.frame_ref)}">Open measurement frame</a></td>'
     )
+
+
+def item_value_cell(item: Item, currency: str, market: str) -> str:
+    bounds = item_bounds(item, currency, market)
+    if bounds is None:
+        if item.status == "needs_appraisal":
+            return "<td>Appraisal required</td>"
+        return (
+            "<td>User confirmed print. Unpriced</td>"
+            if item.print_confirmed
+            else "<td>Unpriced</td>"
+        )
+    low, high = bounds
+    value = f"{low:.2f}" if item.status == "priced" else f"{low:.2f}–{high:.2f}"
+    sources = []
+    for offer in item.replacement_cost.offers:
+        assert offer.url and offer.seller and offer.retrieved_at and offer.match_basis
+        sources.append(
+            f'<a href="{escape(offer.url)}">{escape(offer.seller)}</a> '
+            f"{escape(offer.listing_title or '')} · {currency} {offer.amount:.2f} · new · "
+            f"{offer.retrieved_at.date().isoformat()} UTC<br>{escape(offer.match_basis)}"
+        )
+    return f"<td>{escape(currency)} {value}<br>" + "<br>".join(sources) + "</td>"
 
 
 def report_html(packet_json: str) -> str:
@@ -119,13 +166,7 @@ def report_html(packet_json: str) -> str:
     item_rows = "".join(
         f"<tr><td>{item.id}</td><td>{escape(item.category or '')}</td>"
         f'<td><a href="{escape(item.frame_ref)}">Open item frame</a></td>'
-        + (
-            "<td>Appraisal required</td>"
-            if item.status == "needs_appraisal"
-            else "<td>User confirmed print. Unpriced</td>"
-            if item.print_confirmed is True
-            else "<td>Unpriced</td>"
-        )
+        + item_value_cell(item, sweep.currency, sweep.country)
         + "</tr>"
         for item in packet.items
     )
@@ -144,6 +185,7 @@ def report_html(packet_json: str) -> str:
 Unidentified: {totals.books_unidentified}.</p>
 <p>Included book replacement cost: {sweep.currency} {totals.books_replacement_cost:.2f}.
 Included used value: {sweep.currency} {totals.books_used_value:.2f}.
+Included non-book replacement cost: {sweep.currency} {totals.items_replacement_cost_low:.2f}–{totals.items_replacement_cost_high:.2f}.
 Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <table><caption>Book observations</caption>
 <thead><tr><th>Book ID</th><th>Status</th><th>Title</th><th>Author</th><th>Publisher</th><th>Evidence</th>

@@ -27,7 +27,7 @@ from .models import (
     SweepInput,
     Valuation,
 )
-from .packet import calculate_totals
+from .packet import calculate_totals, item_bounds
 
 
 class Storage:
@@ -356,6 +356,23 @@ class Storage:
                 saved.append(item)
         return saved
 
+    def save_item_valuation(
+        self, sweep_id: UUID, previous: Item, updated: Item
+    ) -> None:
+        with self.connection(write=True) as db:
+            row = db.execute(
+                "SELECT result FROM items WHERE sweep_id=? AND id=?",
+                (str(sweep_id), str(previous.id)),
+            ).fetchone()
+            if row is None or Item.model_validate_json(row["result"]) != previous:
+                raise HTTPException(
+                    409, "The item changed during lookup. Retry valuation."
+                )
+            db.execute(
+                "UPDATE items SET result=? WHERE sweep_id=? AND id=?",
+                (updated.model_dump_json(), str(sweep_id), str(updated.id)),
+            )
+
     def packet(self, sweep_id: UUID) -> Packet:
         key = (str(sweep_id),)
         with self.connection() as db:
@@ -421,10 +438,13 @@ class Storage:
                     )
                 )
         for item in items:
+            if item_bounds(item, sweep["currency"], sweep["country"]):
+                continue
             reason = (
                 "Artwork or portrait requires appraisal until the user confirms it is a print."
                 if item.status == "needs_appraisal"
-                else "No sourced non-book replacement value is available."
+                else item.valuation_review
+                or "No sourced non-book replacement value is available."
             )
             reviews.append(
                 Review(ref_id=item.id, reason=reason, frame_ref=item.frame_ref)

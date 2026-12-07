@@ -17,6 +17,7 @@ from pydantic import AwareDatetime
 from starlette.background import BackgroundTask
 
 from .detection import FrameAnalysis
+from .item_pricing import confirm_item_value, price_sweep_items
 from .items import detect_sweep_items, record_artwork
 from .measurement import measure_spine
 from .models import (
@@ -27,6 +28,7 @@ from .models import (
     Identification,
     Item,
     ItemDetection,
+    ItemValuationEvidence,
     Packet,
     Reconciliation,
     SpineMeasurement,
@@ -70,6 +72,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post(base + "/detect-items")
     def detect_items(sweep_id: UUID) -> ItemDetection:
         return detect_sweep_items(store, sweep_id)
+
+    @app.post(base + "/price-items")
+    def price_items(sweep_id: UUID) -> ItemDetection:
+        return price_sweep_items(store, sweep_id)
+
+    @app.post(base + "/items/{item_id}/value")
+    def value_item(
+        sweep_id: UUID, item_id: UUID, evidence: ItemValuationEvidence
+    ) -> Item:
+        return confirm_item_value(store, sweep_id, item_id, evidence)
 
     @app.post(base + "/items/artwork")
     def add_artwork(sweep_id: UUID, observation: ArtworkObservation) -> Item:

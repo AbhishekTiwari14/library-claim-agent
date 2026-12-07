@@ -16,6 +16,51 @@ function postJSON(path, body) {
   });
 }
 
+function showItemPricing(base, packet) {
+  if (packet.sweep.country !== "IN" || packet.sweep.currency !== "INR") return;
+  for (const item of packet.items) {
+    if (item.category !== "cup" || !item.bbox_xyxy) continue;
+    const line = document.createElement("p");
+    const evidence = document.createElement("a");
+    evidence.href = `${base}/${item.frame_ref}`;
+    evidence.target = "_blank";
+    evidence.rel = "noopener";
+    evidence.textContent = "Open cup evidence";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Confirm plain white ceramic mug and check prices";
+    const result = document.createElement("span");
+    result.setAttribute("role", "status");
+    const crop = document.createElement("canvas");
+    crop.hidden = true;
+    crop.setAttribute("aria-label", "Detected cup crop");
+    const image = new Image();
+    image.onload = () => {
+      const [x1, y1, x2, y2] = item.bbox_xyxy;
+      crop.width = 72;
+      crop.height = Math.round(72 * (y2 - y1) / (x2 - x1));
+      crop.getContext("2d").drawImage(image, x1, y1, x2 - x1, y2 - y1, 0, 0, crop.width, crop.height);
+      crop.hidden = false;
+    };
+    image.src = evidence.href;
+    button.onclick = async () => {
+      button.disabled = true;
+      result.textContent = " Checking local listings…";
+      try {
+        const priced = await postJSON(`${base}/items/${item.id}/value`, { profile: "plain white ceramic mug" });
+        const { low, high } = priced.replacement_cost;
+        result.textContent = low === null ? ` ${priced.valuation_review}` : ` INR ${low.toFixed(2)}–${high.toFixed(2)}. Download the updated claim packet.`;
+      } catch {
+        result.textContent = " Valuation could not be saved. The claim packet is still available.";
+      } finally {
+        button.disabled = false;
+      }
+    };
+    line.append(crop, " ", evidence, " ", button, result);
+    byId("item-pricing").append(line);
+  }
+}
+
 async function cameraFrame() {
   const width = preview.videoWidth;
   const height = preview.videoHeight;
@@ -124,6 +169,7 @@ byId("controls").addEventListener("submit", async event => {
   lockSettings(true);
   byId("frames").replaceChildren();
   byId("analysis-result").replaceChildren();
+  byId("item-pricing").replaceChildren();
   status("analysis-status", "");
   byId("packet").hidden = byId("export").hidden = byId("measure").hidden = byId("retry").hidden = true;
   status("upload", "Waiting for a camera frame.");
@@ -207,6 +253,12 @@ byId("end").onclick = async () => {
       await request(session.base + "/detect-items", { method: "POST" }, 30000);
     } catch {
       finishMessage += " Non-book detection unavailable.";
+    }
+    try {
+      await request(session.base + "/price-items", { method: "POST" }, 25000);
+      showItemPricing(session.base, await request(session.base + "/packet"));
+    } catch {
+      finishMessage += " Non-book valuation unavailable.";
     }
     byId("packet").href = session.base + "/packet";
     byId("export").href = session.base + "/export";
