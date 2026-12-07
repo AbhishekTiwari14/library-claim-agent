@@ -23,9 +23,11 @@ Open the [sweep screen](http://localhost:8000/) or [interactive API](http://loca
 
 If `py -3.12` cannot find Python, invoke the Python 3.12 executable by its full path to create the virtual environment. Browser capture can run with the blank settings in [.env.example](.env.example). Its Gemini settings are optional and the Windows launcher can read them from a local `.env` file.
 
-### Optional live voice
+### Optional live voice and Gemini Vision recognition
 
-In the PowerShell window used to launch Uvicorn, enter a Gemini API key with Live access. This prompt masks the key. The app reads the server process environment. It also accepts `GEMINI_API_KEY`. The model defaults to `gemini-3.8-live` and can be set through `GEMINI_LIVE_MODEL`. Restart the server after changing these settings.
+In the PowerShell window used to launch Uvicorn, enter a Gemini API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). This prompt masks the key. Live voice defaults to `gemini-3.8-live` via `GEMINI_LIVE_MODEL`. Multimodal book recognition defaults to `gemini-3.6-flash` via `GEMINI_VISION_MODEL` (independent of `GEMINI_LIVE_MODEL`), with configurable `GEMINI_VISION_MAX_FRAMES` (default `6`), `GEMINI_VISION_CONCURRENCY` (default `1`), `GEMINI_VISION_RPM` (default `6`), and `GEMINI_VISION_ENABLED` (`0`/`false` to force local fallback). Restart the server after changing these settings.
+
+When a free-tier Gemini API key is used, avoid sending frames containing people or personal documents; Google's free-tier terms permit human review and model-improvement use of submitted inputs and outputs. Responses are cached in SQLite (`vision_cache`) by image SHA-256, model ID, and prompt schema version so unchanged replays do not reuse API quota. When Gemini Vision is disabled, unkeyed, quota-limited (`429`), or fails, reconciliation explicitly falls back to YOLOv10n and Tesseract OCR.
 
 ```powershell
 $env:GOOGLE_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Gemini API key' -AsSecureString)).Password
@@ -71,7 +73,7 @@ To retry a request after a lost response, generate and supply the same UUID on e
 
 In the browser, **End sweep** stops capture, waits for frame analysis, reconciles books, reads the saved spines and checks prices before unlocking the packet and ZIP download, then displays and speaks a deterministic summary of the validated packet when live voice is configured. If reconciliation fails, use **Retry reconciliation** after checking the server. API callers can end capture, call `POST /api/sweeps/{sweep_id}/analysis/{frame_id}` for any saved frame without an analysis, then call `POST /api/sweeps/{sweep_id}/reconcile`, `POST /api/sweeps/{sweep_id}/identify`, `POST /api/sweeps/{sweep_id}/price` and `GET /api/sweeps/{sweep_id}/summary` in order. Repeating the frame upload, analysis or reconciliation preserves the count. Use this path on sweeps without manually entered books.
 
-The matcher checks overlap using translation or a local visual-feature affine fit. Ambiguous box links and observations with inadequate feature support go to evidence-linked review. The browser shows provisional frame counts during capture. The reconciled count can be lower than the true count.
+The reconciliation stage runs **Gemini Vision** (`claim_agent/vision.py`) as the primary book recognition engine on up to `GEMINI_VISION_MAX_FRAMES` (default `6`) sharp, temporally spread frames selected from non-blurred captures (falling back to all frames only when needed), validating `[ymin, xmin, ymax, xmax]` normalized boxes, binding original `frame_ref` and timestamps in application code, grounding claimed titles against verbatim text, and suppressing exact intra-frame duplicates while preserving adjacent and distinct physical copies. Cross-frame tracking associates books via visual alignment (translation, ORB affine fit, and short saved-frame homography chains) plus multi-book ordered shelf-neighborhood correspondence for unaligned zoom jumps without ever deduplicating solely by title or author. When Gemini Vision is disabled, unkeyed, or unavailable, `reconcile_sweep` and `identify_spines` explicitly fall back to YOLOv10n + Tesseract OCR. During live capture, YOLOv10n still provides fast frame-local provisional boxes and blur cues without blocking voice or waiting on Vision API calls.
 
 ## Non-book inventory
 

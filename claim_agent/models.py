@@ -67,7 +67,11 @@ class SpineReading(FrameBookBox):
     read_bbox_xyxy: tuple[int, int, int, int]
     rotation_degrees: Literal[0, 90, 270]
     raw_text: str | None
-    engine: Literal["Tesseract"] = "Tesseract"
+    engine: Literal["Tesseract", "Gemini Vision"] = "Tesseract"
+    model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    uncertainty_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     processing_ms: float
 
 

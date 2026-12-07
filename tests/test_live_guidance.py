@@ -115,6 +115,7 @@ def fixture_app():
     os.environ["GOOGLE_API_KEY"] = "fixture"
     patch("claim_agent.voice.open_session", session).start()
     patch("claim_agent.detection.detect_frame", side_effect=detect).start()
+    patch("claim_agent.vision.vision_enabled", return_value=False).start()
     return create_app()
 
 

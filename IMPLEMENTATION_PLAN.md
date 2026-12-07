@@ -62,7 +62,7 @@ The earlier Android handset check passed for the greeting, an interruption, a sp
 - [ ] Sample frames at a practical rate; increase sampling when needed.
 - [ ] Run blur/brightness/glare/occlusion checks.
 - [ ] Save frames and metadata.
-- [ ] Detect books, including horizontal stacks.
+- [x] Detect books, including horizontal stacks (Gemini Vision primary in `claim_agent/vision.py`; YOLOv10n retained for live boxes and explicit fallback).
 - [x] Verify first-frame detection and export of a supported non-book category on a desk fixture.
 - [x] Verify non-book tracking across staged overlapping frames, late arrivals, separate items of one category, and review for unaligned views.
 - [ ] Evaluate non-book detection and counting across the room sweep.
@@ -77,9 +77,9 @@ The earlier Android handset check passed for the greeting, an interruption, a sp
 ### M5 — Spine OCR and identification (about 2 hours)
 - [x] Crop reconciled spine regions and retain frame references and both crop bounds.
 - [x] Run local OCR in End sweep and preserve raw text in the export.
-- [x] Populate supported titles and explicitly labelled author/publisher text (tested with fixtures, with a real Android title check).
+- [x] Populate supported titles and explicitly labelled author/publisher text (Gemini Vision primary with verbatim grounding + Tesseract fallback; tested with fixtures and `cb676c51` replay recovering 13/13 physical books and 11/13 legible titles across 28 exported lines).
 - [ ] Resolve metadata/edition only with supporting evidence.
-- [x] Mark unreadable or ambiguous books unidentified and keep export available after an OCR failure.
+- [x] Mark unreadable or ambiguous books unidentified and keep export available after an OCR or Vision failure (8 mocked tests in `tests/test_vision.py` and 3 in `tests/test_ocr.py`).
 - [ ] Evaluate against the hand-read ground truth.
 
 **Exit condition:** measured title/count metrics are available; no forced guesses.

@@ -330,8 +330,14 @@ def identify_spines(store: Storage, sweep_id: UUID) -> Identification:
         reconciled = store.reconciliation(db, sweep_id)
         if reconciled is None:
             raise HTTPException(409, "Reconcile the sweep before reading spines.")
-        refs = {book.frame_ref for book in reconciled.books} | {
-            obs.frame_ref for book in reconciled.books for obs in book.observations
+        fallback_books = [
+            book
+            for book in reconciled.books
+            if book.spine_reading is None
+            or book.spine_reading.engine != "Gemini Vision"
+        ]
+        refs = {book.frame_ref for book in fallback_books} | {
+            obs.frame_ref for book in fallback_books for obs in book.observations
         }
         frames = {ref: store.find_frame(db, sweep_id, ref) for ref in refs}
     evidence = {
@@ -339,11 +345,19 @@ def identify_spines(store: Storage, sweep_id: UUID) -> Identification:
     }
     books: list[Book] = []
     reviews: list[Review] = []
-    ids = {book.id for book in reconciled.books}
+    fallback_ids = {book.id for book in fallback_books}
     reviews.extend(
-        review for review in reconciled.review_queue if review.ref_id not in ids
+        review
+        for review in reconciled.review_queue
+        if review.ref_id not in fallback_ids
     )
     for book in reconciled.books:
+        if (
+            book.spine_reading is not None
+            and book.spine_reading.engine == "Gemini Vision"
+        ):
+            books.append(book)
+            continue
         updated, review = read_book(book, evidence, start + 45)
         books.append(updated)
         reviews.append(review)

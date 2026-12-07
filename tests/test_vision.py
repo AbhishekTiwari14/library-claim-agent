@@ -1,0 +1,636 @@
+"""Mocked unit tests for Gemini Vision recognition, validation, caching and fallback."""
+
+import json
+import os
+import unittest
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+from test_evidence import SWEEP
+from test_reconciliation import EPOCH, LEFT, RIGHT, pan, synthetic_scene
+
+from claim_agent.api import create_app
+from claim_agent.india_sources import Offer
+from claim_agent.models import Frame
+from claim_agent.vision import (
+    norm_box_to_pixels,
+    select_representative_frames,
+    validate_frame_response,
+)
+
+NOVEL = "The Alchemist"
+PRICE_TIME = datetime(2026, 1, 2, 12, 30, tzinfo=UTC)
+
+
+def solid_book_image(width: int = 800, height: int = 600, label: str = "A") -> bytes:
+    img = Image.new("RGB", (width, height), "#f2efe9")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((80, 100, 220, 480), fill="#883322", outline="#111111", width=3)
+    draw.rectangle((230, 90, 370, 490), fill="#224466", outline="#111111", width=3)
+    for y in range(120, 460, 36):
+        draw.line((95, y, 205, y), fill="#f5e6c8", width=4)
+        draw.line((245, y, 355, y), fill="#f5e6c8", width=4)
+    draw.text((100, 140), label, fill="white")
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def to_norm(box: tuple[int, int, int, int], width: int, height: int) -> list[int]:
+    x1, y1, x2, y2 = box
+    return [
+        round(y1 * 1000 / height),
+        round(x1 * 1000 / width),
+        round(y2 * 1000 / height),
+        round(x2 * 1000 / width),
+    ]
+
+
+def _make_frame(
+    index: int, ref: str = "frames/f1.jpg", width: int = 1080, height: int = 1920
+) -> Frame:
+    from uuid import uuid4
+
+    return Frame(
+        id=uuid4(),
+        frame_ref=ref,
+        captured_at=EPOCH + timedelta(seconds=index),
+        media_type="image/jpeg",
+        width_px=width,
+        height_px=height,
+        sha256="a" * 64,
+    )
+
+
+class VisionValidationTest(unittest.TestCase):
+    def test_box_normalization_rejects_malformed_oob_and_degenerate_boxes(self):
+        self.assertEqual(
+            norm_box_to_pixels([100, 200, 500, 400], 1000, 2000), (200, 200, 400, 1000)
+        )
+        self.assertIsNone(norm_box_to_pixels([-50, 0, 500, 500], 1000, 2000))
+        self.assertIsNone(norm_box_to_pixels([0, 0, 1200, 500], 1000, 2000))
+        self.assertIsNone(norm_box_to_pixels([300, 200, 300, 400], 1000, 2000))
+        self.assertIsNone(norm_box_to_pixels([0, 0, 1000, 1000], 1000, 2000))
+        self.assertIsNone(norm_box_to_pixels([10, 10, 12, 12], 1000, 2000))
+        self.assertIsNone(norm_box_to_pixels([float("nan"), 10, 50, 50], 1000, 2000))
+
+    def test_validate_frame_response_grounds_titles_dedupes_exact_and_routes_appraisal(
+        self,
+    ):
+        img = solid_book_image(800, 600)
+        frame = _make_frame(0, ref="frames/saved.jpg", width=800, height=600)
+        payload = {
+            "books": [
+                {
+                    "box_2d": [150, 100, 800, 275],
+                    "title": "The Alchemist",
+                    "author": "Paulo Coelho",
+                    "publisher": None,
+                    "edition": None,
+                    "isbn": "978-0-06-231500-7",
+                    "verbatim_text": "Paulo Coelho THE ALCHEMIST",
+                    "status": "identified",
+                    "uncertainty_reason": None,
+                },
+                {
+                    # Exact duplicate emission (~IoU 0.99) without author: suppressed cleanly
+                    "box_2d": [152, 101, 800, 274],
+                    "title": "The Alchemist",
+                    "author": None,
+                    "publisher": None,
+                    "edition": None,
+                    "isbn": None,
+                    "verbatim_text": "THE ALCHEMIST",
+                    "status": "identified",
+                    "uncertainty_reason": None,
+                },
+                {
+                    # Adjacent narrow book with hallucinated title not in verbatim_text
+                    "box_2d": [150, 285, 810, 460],
+                    "title": "Hallucinated Secret History",
+                    "author": None,
+                    "publisher": None,
+                    "edition": None,
+                    "isbn": "bad-isbn-12",
+                    "verbatim_text": "blurred dots unreadable",
+                    "status": "identified",
+                    "uncertainty_reason": None,
+                },
+                {
+                    # Rare/signed copy stays needs_appraisal
+                    "box_2d": [150, 470, 810, 600],
+                    "title": "Dune",
+                    "author": "Frank Herbert",
+                    "publisher": None,
+                    "edition": "Signed Copy 1965",
+                    "isbn": None,
+                    "verbatim_text": "DUNE Frank Herbert Signed Copy",
+                    "status": "identified",
+                    "uncertainty_reason": None,
+                },
+                {
+                    # Out-of-bounds box discarded into review
+                    "box_2d": [100, -100, 800, 200],
+                    "title": "Bogus",
+                    "author": None,
+                    "publisher": None,
+                    "edition": None,
+                    "isbn": None,
+                    "verbatim_text": "Bogus",
+                    "status": "identified",
+                    "uncertainty_reason": None,
+                },
+            ]
+        }
+        proposals, reviews = validate_frame_response(
+            json.dumps(payload), frame, img, "gemini-3.6-flash", 120.5
+        )
+        self.assertEqual(len(proposals), 3)
+        self.assertEqual(proposals[0].title, "The Alchemist")
+        self.assertEqual(proposals[0].author, "Paulo Coelho")
+        self.assertEqual(proposals[0].isbn, "9780062315007")
+        self.assertEqual(proposals[0].box.frame_ref, "frames/saved.jpg")
+        self.assertEqual(proposals[1].status, "unidentified")
+        self.assertIsNone(proposals[1].title)
+        self.assertIsNone(proposals[1].isbn)
+        self.assertEqual(proposals[2].status, "needs_appraisal")
+        self.assertTrue(any("Discarded malformed" in r.reason for r in reviews))
+
+    def test_select_representative_frames_prefers_sharp_spanning_windows(self):
+        img = solid_book_image(800, 600)
+        items = [
+            (
+                _make_frame(i, ref=f"frames/f{i}.jpg", width=800, height=600),
+                {
+                    "quality": {
+                        "blurred": i % 2 == 0,
+                        "sharpness": 120.0 if i % 2 == 0 else 500.0 + i,
+                    },
+                    "books": [{"bbox_xyxy": (80, 100, 220, 480)}] if i % 3 == 1 else [],
+                },
+                img,
+            )
+            for i in range(12)
+        ]
+        selected = select_representative_frames(items, budget=4)
+        self.assertEqual(len(selected), 4)
+        self.assertTrue(all(not a["quality"]["blurred"] for _, a, _ in selected))
+
+
+class VisionPipelineIntegrationTest(unittest.TestCase):
+    def _upload(self, client, base: str, idx: int, data: bytes, yolo_boxes: list):
+        with patch(
+            "claim_agent.detection.detect_frame",
+            return_value=(
+                [
+                    {"bbox_xyxy": box, "confidence": 0.85, "status": "unidentified"}
+                    for box in yolo_boxes
+                ],
+                [],
+            ),
+        ):
+            frame = (
+                client.post(
+                    base + "/frames",
+                    data={"captured_at": (EPOCH + timedelta(seconds=idx)).isoformat()},
+                    files={"image": (f"f{idx}.jpg", data, "image/jpeg")},
+                )
+                .raise_for_status()
+                .json()
+            )
+            client.post(base + "/analysis/" + frame["id"]).raise_for_status()
+        return frame
+
+    def test_adjacent_identical_titles_and_unreadable_books_preserved_across_frames(
+        self,
+    ):
+        img1, img2 = synthetic_scene((LEFT, RIGHT), (0, 18))
+        b1_l = to_norm(LEFT, 192, 128)
+        b1_r = to_norm(RIGHT, 192, 128)
+        b2_l = to_norm(tuple(pan(LEFT, 18)), 192, 128)
+        b2_r = to_norm(tuple(pan(RIGHT, 18)), 192, 128)
+        b_stack_top = [780, 10, 920, 200]
+
+        responses = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": b1_l,
+                            "title": None,
+                            "author": None,
+                            "verbatim_text": None,
+                            "status": "unidentified",
+                            "uncertainty_reason": "Angled blur on copy 1",
+                        },
+                        {
+                            "box_2d": b1_r,
+                            "title": "The Alchemist",
+                            "author": "Paulo Coelho",
+                            "verbatim_text": "Paulo Coelho The Alchemist",
+                            "status": "identified",
+                            "uncertainty_reason": None,
+                        },
+                        {
+                            "box_2d": b_stack_top,
+                            "title": None,
+                            "author": None,
+                            "verbatim_text": "blurred",
+                            "status": "unidentified",
+                            "uncertainty_reason": "Unreadable narrow spine",
+                        },
+                    ]
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": b2_l,
+                            "title": "The Alchemist",
+                            "author": "Paulo Coelho",
+                            "verbatim_text": "Paulo Coelho The Alchemist",
+                            "status": "identified",
+                            "uncertainty_reason": None,
+                        },
+                        {
+                            "box_2d": b2_r,
+                            "title": "The Alchemist",
+                            "author": "Paulo Coelho",
+                            "verbatim_text": "Paulo Coelho The Alchemist",
+                            "status": "identified",
+                            "uncertainty_reason": None,
+                        },
+                    ]
+                }
+            ),
+        }
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                GOOGLE_API_KEY="test-key",
+                GEMINI_VISION_MODEL="gemini-3.6-flash",
+                GEMINI_VISION_RPM="60",
+            ),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (responses[data], {"total_tokens": 500}),
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            f1 = self._upload(client, base, 0, img1, [LEFT, RIGHT])
+            f2 = self._upload(client, base, 1, img2, [pan(LEFT, 18), pan(RIGHT, 18)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(len(rec["books"]), 3)
+            identified = [b for b in rec["books"] if b["status"] == "identified"]
+            unidentified = [b for b in rec["books"] if b["status"] == "unidentified"]
+            self.assertEqual(len(identified), 2)
+            self.assertEqual(len(unidentified), 1)
+            self.assertTrue(all(b["title"] == "The Alchemist" for b in identified))
+            self.assertTrue(
+                all(
+                    b["spine_reading"]["engine"] == "Gemini Vision"
+                    for b in rec["books"]
+                )
+            )
+            self.assertEqual({b["frame_ref"] for b in rec["books"]}, {f1["frame_ref"]})
+            self.assertTrue(
+                any(
+                    len(b["observations"]) == 2
+                    and any(
+                        o["frame_ref"] == f2["frame_ref"] for o in b["observations"]
+                    )
+                    for b in identified
+                )
+            )
+
+    def test_unaligned_singleton_same_title_not_deduplicated_while_multi_book_zoom_links(
+        self,
+    ):
+        img1 = solid_book_image(800, 600, "S1")
+        img2 = solid_book_image(960, 540, "S2")
+        img3 = solid_book_image(640, 480, "S3")
+        responses = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 100, 800, 260],
+                            "title": "Book Alpha",
+                            "author": "Author One",
+                            "verbatim_text": "Book Alpha Author One",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [150, 290, 800, 450],
+                            "title": "Book Beta",
+                            "author": "Author Two",
+                            "verbatim_text": "Book Beta Author Two",
+                            "status": "identified",
+                        },
+                    ]
+                }
+            ),
+            # Completely scaled/cropped view of the SAME 2 adjacent books (zero ORB match due to size/draw differences)
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 180, 860, 390],
+                            "title": "Book Alpha",
+                            "author": "Author One",
+                            "verbatim_text": "Book Alpha Author One",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [120, 420, 860, 620],
+                            "title": "Book Beta",
+                            "author": "Author Two",
+                            "verbatim_text": "Book Beta Author Two",
+                            "status": "identified",
+                        },
+                    ]
+                }
+            ),
+            # Different shelf containing a second copy of Book Alpha alone -> MUST remain distinct
+            img3: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [200, 500, 850, 720],
+                            "title": "Book Alpha",
+                            "author": "Author One",
+                            "verbatim_text": "Book Alpha Author One",
+                            "status": "identified",
+                        },
+                    ]
+                }
+            ),
+        }
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (responses[data], {}),
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [(80, 100, 200, 480)])
+            self._upload(client, base, 1, img2, [(180, 70, 370, 460)])
+            self._upload(client, base, 2, img3, [(320, 96, 460, 408)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(len(rec["books"]), 3)
+            alphas = [b for b in rec["books"] if b["title"] == "Book Alpha"]
+            self.assertEqual(len(alphas), 2)
+
+    def test_quota_429_zero_success_falls_back_to_yolo_and_tesseract(self):
+        (img,) = synthetic_scene((LEFT,), (0,))
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=RuntimeError("429 RESOURCE_EXHAUSTED"),
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img, [LEFT])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(len(rec["books"]), 1)
+            self.assertEqual(rec["books"][0]["status"], "unidentified")
+            self.assertTrue(any("429" in r["reason"] for r in rec["review_queue"]))
+
+    def test_quota_429_mid_sweep_preserves_partial_vision_and_cache_reuses_sha256(self):
+        img1 = solid_book_image(800, 600, "One")
+        img2 = solid_book_image(800, 600, "Two")
+        calls = 0
+
+        def fake_vision(data, *, model, api_key, timeout_s):
+            nonlocal calls
+            calls += 1
+            if data == img1:
+                return (
+                    json.dumps(
+                        {
+                            "books": [
+                                {
+                                    "box_2d": [150, 100, 800, 300],
+                                    "title": "Partial Success Book",
+                                    "author": None,
+                                    "verbatim_text": "Partial Success Book",
+                                    "status": "identified",
+                                }
+                            ]
+                        }
+                    ),
+                    {"total_tokens": 200},
+                )
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.dict(
+                    os.environ,
+                    GOOGLE_API_KEY="test-key",
+                    GEMINI_VISION_MODEL="model-a",
+                    GEMINI_VISION_CONCURRENCY="1",
+                    GEMINI_VISION_RPM="60",
+                ),
+                patch(
+                    "claim_agent.vision.generate_frame_vision_json",
+                    side_effect=fake_vision,
+                ),
+                TestClient(create_app(root)) as client,
+            ):
+                s1 = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+                b1 = "/api/sweeps/" + s1["id"]
+                self._upload(client, b1, 0, img1, [])
+                self._upload(client, b1, 1, img2, [])
+                client.post(
+                    b1 + "/complete",
+                    json={
+                        "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                        "duration_s": 5.0,
+                    },
+                ).raise_for_status()
+                rec1 = client.post(b1 + "/reconcile").raise_for_status().json()
+                self.assertEqual(len(rec1["books"]), 1)
+                self.assertEqual(rec1["books"][0]["title"], "Partial Success Book")
+                self.assertTrue(
+                    any(
+                        "1/2 representative frames" in r["reason"]
+                        for r in rec1["review_queue"]
+                    )
+                )
+                self.assertEqual(calls, 2)
+
+                # Replay same single frame on a second sweep -> MUST hit SQLite cache (calls stays 2)
+                s2 = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+                b2 = "/api/sweeps/" + s2["id"]
+                self._upload(client, b2, 0, img1, [])
+                client.post(
+                    b2 + "/complete",
+                    json={
+                        "ended_at": (EPOCH + timedelta(seconds=3)).isoformat(),
+                        "duration_s": 3.0,
+                    },
+                ).raise_for_status()
+                rec2 = client.post(b2 + "/reconcile").raise_for_status().json()
+                self.assertEqual(len(rec2["books"]), 1)
+                self.assertEqual(calls, 2)
+
+                # Changing GEMINI_VISION_MODEL invalidates cache cleanly
+                with patch.dict(os.environ, GEMINI_VISION_MODEL="model-b"):
+                    s3 = (
+                        client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+                    )
+                    b3 = "/api/sweeps/" + s3["id"]
+                    self._upload(client, b3, 0, img1, [])
+                    client.post(
+                        b3 + "/complete",
+                        json={
+                            "ended_at": (EPOCH + timedelta(seconds=3)).isoformat(),
+                            "duration_s": 3.0,
+                        },
+                    ).raise_for_status()
+                    client.post(b3 + "/reconcile").raise_for_status()
+                    self.assertEqual(calls, 3)
+
+    def test_end_to_end_vision_pricing_appraisal_and_spoken_summary(self):
+        img = solid_book_image(960, 540, "Mix")
+        payload = json.dumps(
+            {
+                "books": [
+                    {
+                        "box_2d": [150, 100, 800, 260],
+                        "title": NOVEL,
+                        "author": "Paulo Coelho",
+                        "verbatim_text": f"Paulo Coelho {NOVEL}",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [150, 300, 800, 460],
+                        "title": "Dune",
+                        "author": "Frank Herbert",
+                        "edition": "Signed Edition",
+                        "verbatim_text": "Dune Signed Edition",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [150, 500, 800, 620],
+                        "title": None,
+                        "author": None,
+                        "verbatim_text": None,
+                        "status": "unidentified",
+                        "uncertainty_reason": "Worn blank spine",
+                    },
+                ]
+            }
+        )
+        new_offer = Offer(
+            title=NOVEL,
+            binding="Paperback",
+            language="English",
+            isbn="9780062315007",
+            publisher=None,
+            amount=Decimal(350),
+            condition="new",
+            seller="Bookscape",
+            url="https://bookscape.com/product/alchemist",
+            retrieved_at=PRICE_TIME,
+        )
+        used_offer = Offer(
+            title=NOVEL,
+            binding="Paperback",
+            language="English",
+            isbn="9780062315007",
+            publisher=None,
+            amount=Decimal(149),
+            condition="used",
+            seller="Bookchor",
+            url="https://www.bookchor.com/book/alchemist",
+            retrieved_at=PRICE_TIME,
+        )
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                return_value=(payload, {"total_tokens": 400}),
+            ),
+            patch("claim_agent.pricing.new_offers", return_value=[new_offer]),
+            patch("claim_agent.pricing.used_offers", return_value=[used_offer]),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img, [])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            client.post(base + "/reconcile").raise_for_status()
+            client.post(base + "/identify").raise_for_status()
+            client.post(base + "/price").raise_for_status()
+            packet = client.get(base + "/packet").raise_for_status().json()
+            summary = client.get(base + "/summary").raise_for_status().json()["summary"]
+            self.assertEqual(packet["totals"]["book_count"], 3)
+            self.assertEqual(packet["totals"]["books_identified"], 1)
+            self.assertEqual(packet["totals"]["books_unidentified"], 1)
+            self.assertEqual(packet["totals"]["books_replacement_cost"], 350.0)
+            self.assertEqual(packet["totals"]["books_used_value"], 149.0)
+            self.assertEqual(packet["totals"]["excluded_from_totals"], 2)
+            self.assertIn("Books: 3 physical, 1 identified, 1 unidentified.", summary)
+            self.assertIn("INR 350.00", summary)
+            self.assertIn(
+                "2 inventory lines are excluded from financial totals.", summary
+            )
+            with ZipFile(
+                BytesIO(client.get(base + "/export").raise_for_status().content)
+            ) as archive:
+                exported = json.loads(archive.read("claim_packet.json"))
+            self.assertEqual(exported["totals"], packet["totals"])

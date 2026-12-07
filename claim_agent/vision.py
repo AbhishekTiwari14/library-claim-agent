@@ -1,0 +1,730 @@
+"""Gemini multimodal vision book recognition with caching, validation and rate limits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from io import BytesIO
+from threading import Lock
+from time import monotonic, perf_counter, sleep
+from typing import Literal
+from uuid import UUID, uuid5
+
+from PIL import Image
+from pydantic import BaseModel, Field, ValidationError
+
+from .alignment import Box, align, features
+from .book_evidence import panel_like_region
+from .models import Frame, FrameBookBox, Review
+from .pricing import EXCEPTIONAL
+from .storage import Storage
+
+DEFAULT_VISION_MODEL = "gemini-3.6-flash"
+DEFAULT_MAX_FRAMES = 6
+DEFAULT_CONCURRENCY = 1
+DEFAULT_RPM = 6.0
+DEFAULT_REQUEST_TIMEOUT_S = 35.0
+DEFAULT_DEADLINE_S = 110.0
+
+PROMPT = """Inventory every visible physical book (upright, tilted, or horizontally stacked) in this image.
+Rules:
+1. Return ONE entry per distinct visible physical book. Never merge adjacent books into one box.
+2. Coordinate order for box_2d MUST be [ymin, xmin, ymax, xmax] normalized to 0..1000 integers (top, left, bottom, right).
+3. Populate title, author, publisher, edition, or isbn ONLY when that field is explicitly readable on the book in this image. Otherwise return null.
+4. Never infer missing words of a cropped/blurry title or guess a title, author, or subtitle from cover color, course code, spine style, or prior knowledge. If unreadable or incomplete, set title=null, status="unidentified", and explain in uncertainty_reason.
+5. Copy verbatim_text strictly from what is readable on that physical book; do not invent or complete unseen characters.
+6. Do NOT count desk dividers, walls, shelves, electronics, cans, bottles, chairs, bags, or other non-book objects as books.
+7. Never assume two books with identical or similar titles are the same physical copy; emit one entry per visible physical copy.
+8. Set status="needs_appraisal" only if the book explicitly shows rare, signed, autographed, or antiquarian markings."""
+
+PROMPT_VERSION = "v1-" + hashlib.sha256(PROMPT.encode("utf-8")).hexdigest()[:12]
+_PLACEHOLDERS = {"", "null", "none", "n/a", "na", "unknown", "unreadable", "-"}
+_CACHE_LOCK = Lock()
+
+
+class BookObservationOut(BaseModel):
+    box_2d: list[int | float] = Field(
+        description="Tight bounding box [ymin, xmin, ymax, xmax] normalized to 0..1000.",
+        min_length=4,
+        max_length=4,
+    )
+    title: str | None = Field(
+        default=None, description="Clearly readable book title, or null."
+    )
+    author: str | None = Field(
+        default=None, description="Clearly readable author name, or null."
+    )
+    publisher: str | None = Field(
+        default=None, description="Clearly readable publisher/imprint, or null."
+    )
+    edition: str | None = Field(
+        default=None, description="Explicitly readable edition string, or null."
+    )
+    isbn: str | None = Field(
+        default=None, description="Explicitly readable ISBN digits, or null."
+    )
+    verbatim_text: str | None = Field(
+        default=None, description="Exact verbatim text visible on this physical book."
+    )
+    status: Literal["identified", "unidentified", "needs_appraisal"]
+    uncertainty_reason: str | None = Field(
+        default=None, description="Reason for blank or uncertain fields, or null."
+    )
+
+
+class FrameBooksOut(BaseModel):
+    books: list[BookObservationOut] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ValidatedBookProposal:
+    frame: Frame
+    observation_index: int
+    box: FrameBookBox
+    title: str | None
+    author: str | None
+    publisher: str | None
+    edition: str | None
+    isbn: str | None
+    verbatim_text: str | None
+    status: Literal["identified", "unidentified", "needs_appraisal"]
+    uncertainty_reason: str | None
+    model: str
+    processing_ms: float
+
+
+@dataclass
+class VisionSweepResult:
+    mode: Literal["vision", "partial_vision", "disabled", "fallback"]
+    model: str
+    frames_total: int
+    frames_selected: int
+    frames_succeeded: int
+    frames_cached: int
+    frames_failed: int
+    quota_limited: bool = False
+    fallback_reason: str | None = None
+    frame_proposals: list[tuple[Frame, bytes, list[ValidatedBookProposal]]] = field(
+        default_factory=list
+    )
+    reviews: list[Review] = field(default_factory=list)
+    processing_ms: float = 0.0
+
+
+class VisionQuotaError(RuntimeError):
+    """Raised when the vision provider indicates quota or rate exhaustion."""
+
+
+def api_key() -> str:
+    return (
+        os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+    ).strip()
+
+
+def vision_model() -> str:
+    return (
+        os.environ.get("GEMINI_VISION_MODEL", DEFAULT_VISION_MODEL).strip()
+        or DEFAULT_VISION_MODEL
+    )
+
+
+def vision_enabled() -> bool:
+    flag = os.environ.get("GEMINI_VISION_ENABLED", "").strip().casefold()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    return bool(api_key())
+
+
+def _bounded_int(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(low, min(high, int(raw)))
+    except ValueError:
+        return default
+
+
+def _bounded_float(name: str, default: float, low: float, high: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+        return max(low, min(high, value)) if math.isfinite(value) else default
+    except ValueError:
+        return default
+
+
+def vision_max_frames() -> int:
+    return _bounded_int("GEMINI_VISION_MAX_FRAMES", DEFAULT_MAX_FRAMES, 1, 30)
+
+
+def vision_max_concurrency() -> int:
+    return _bounded_int("GEMINI_VISION_CONCURRENCY", DEFAULT_CONCURRENCY, 1, 4)
+
+
+def vision_rpm() -> float:
+    return _bounded_float("GEMINI_VISION_RPM", DEFAULT_RPM, 1.0, 60.0)
+
+
+def vision_request_timeout_s() -> float:
+    return _bounded_float(
+        "GEMINI_VISION_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S, 2.0, 90.0
+    )
+
+
+def vision_deadline_s() -> float:
+    return _bounded_float("GEMINI_VISION_DEADLINE_S", DEFAULT_DEADLINE_S, 5.0, 240.0)
+
+
+class RateLimiter:
+    """Thread-safe minimum-spacing rate limiter."""
+
+    def __init__(self, rpm: float) -> None:
+        self._min_interval = 60.0 / max(1.0, rpm)
+        self._lock = Lock()
+        self._next_at = 0.0
+
+    def acquire(self, deadline: float) -> bool:
+        with self._lock:
+            now = monotonic()
+            wait_s = max(0.0, self._next_at - now)
+            if now + wait_s >= deadline:
+                return False
+            target = max(now, self._next_at)
+            self._next_at = target + self._min_interval
+        if wait_s > 0:
+            sleep(wait_s)
+        return monotonic() < deadline
+
+
+def cache_key(frame_sha256: str, model: str) -> str:
+    return f"{frame_sha256}:{model}:{PROMPT_VERSION}"
+
+
+def _clean_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = " ".join(value.split()).strip()
+    if normalized.casefold() in _PLACEHOLDERS:
+        return None
+    return normalized
+
+
+def _clean_isbn(value: str | None) -> str | None:
+    text = _clean_text(value)
+    if text is None:
+        return None
+    digits = re.sub(r"[^0-9Xx]", "", text).upper()
+    return digits if len(digits) in (10, 13) else None
+
+
+def _alnum_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.casefold())
+
+
+def title_grounded_in_text(title: str, verbatim_text: str | None) -> bool:
+    """Verify an identified title is supported by the visible verbatim text."""
+    if not verbatim_text:
+        return False
+    verbatim_tokens = set(_alnum_tokens(verbatim_text))
+    joined_verbatim = "".join(_alnum_tokens(verbatim_text))
+    title_tokens = _alnum_tokens(title)
+    if not title_tokens or not joined_verbatim:
+        return False
+    distinctive = [token for token in title_tokens if len(token) >= 4] or title_tokens
+    hits = sum(
+        1
+        for token in distinctive
+        if token in verbatim_tokens or token in joined_verbatim
+    )
+    required = (
+        len(distinctive) if len(distinctive) <= 2 else math.ceil(len(distinctive) / 2)
+    )
+    return hits >= required
+
+
+def norm_box_to_pixels(
+    box_2d: Sequence[int | float], width_px: int, height_px: int
+) -> Box | None:
+    """Convert normalized [ymin, xmin, ymax, xmax] (0..1000) to original pixels."""
+    if len(box_2d) != 4 or width_px <= 0 or height_px <= 0:
+        return None
+    if any(
+        isinstance(coord, bool) or not math.isfinite(float(coord)) for coord in box_2d
+    ):
+        return None
+    ymin, xmin, ymax, xmax = (float(coord) for coord in box_2d)
+    if min(ymin, xmin, ymax, xmax) < -10.0 or max(ymin, xmin, ymax, xmax) > 1010.0:
+        return None
+    ymin = max(0.0, min(1000.0, ymin))
+    xmin = max(0.0, min(1000.0, xmin))
+    ymax = max(0.0, min(1000.0, ymax))
+    xmax = max(0.0, min(1000.0, xmax))
+    if ymin >= ymax or xmin >= xmax:
+        return None
+    x1 = max(0, min(width_px, round(xmin * width_px / 1000.0)))
+    y1 = max(0, min(height_px, round(ymin * height_px / 1000.0)))
+    x2 = max(0, min(width_px, round(xmax * width_px / 1000.0)))
+    y2 = max(0, min(height_px, round(ymax * height_px / 1000.0)))
+    box_w, box_h = x2 - x1, y2 - y1
+    img_area = width_px * height_px
+    box_area = box_w * box_h
+    if box_w < 8 or box_h < 8:
+        return None
+    if box_area < 0.0004 * img_area or box_area >= 0.85 * img_area:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _box_iou(a: Box, b: Box) -> float:
+    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = width * height
+    if inter <= 0:
+        return 0.0
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _richness_score(proposal: ValidatedBookProposal) -> tuple[int, int, int]:
+    fields = sum(
+        bool(v)
+        for v in (
+            proposal.title,
+            proposal.author,
+            proposal.publisher,
+            proposal.edition,
+            proposal.isbn,
+        )
+    )
+    identified = 1 if proposal.status != "unidentified" else 0
+    return (identified, fields, len(proposal.verbatim_text or ""))
+
+
+def validate_frame_response(
+    raw_json: str,
+    frame: Frame,
+    image_bytes: bytes,
+    model: str,
+    processing_ms: float,
+) -> tuple[list[ValidatedBookProposal], list[Review]]:
+    """Parse and conservatively validate Gemini observations for a single saved frame."""
+    parsed = FrameBooksOut.model_validate_json(raw_json)
+    proposals: list[ValidatedBookProposal] = []
+    reviews: list[Review] = []
+    with Image.open(BytesIO(image_bytes)) as source:
+        rgb = source.convert("RGB")
+        actual_w, actual_h = rgb.size
+    width_px = frame.width_px if frame.width_px > 0 else actual_w
+    height_px = frame.height_px if frame.height_px > 0 else actual_h
+
+    for index, raw_item in enumerate(parsed.books):
+        px_box = norm_box_to_pixels(raw_item.box_2d, width_px, height_px)
+        if px_box is None:
+            reviews.append(
+                Review(
+                    ref_id=uuid5(frame.id, f"vision-rejected:{index}"),
+                    reason="Discarded malformed, out-of-bounds, or degenerate vision bounding box.",
+                    frame_ref=frame.frame_ref,
+                )
+            )
+            continue
+
+        title = _clean_text(raw_item.title)
+        author = _clean_text(raw_item.author)
+        publisher = _clean_text(raw_item.publisher)
+        edition = _clean_text(raw_item.edition)
+        isbn = _clean_isbn(raw_item.isbn)
+        verbatim = _clean_text(raw_item.verbatim_text)
+        reason = _clean_text(raw_item.uncertainty_reason)
+        status = raw_item.status
+
+        if raw_item.isbn and isbn is None:
+            note = "Discarded unverified non-ISBN code returned by vision model."
+            reason = f"{reason} {note}".strip() if reason else note
+
+        if title is not None and not title_grounded_in_text(title, verbatim):
+            title = None
+            status = "unidentified"
+            note = (
+                "Returned title lacked verbatim text support and was kept unidentified."
+            )
+            reason = f"{reason} {note}".strip() if reason else note
+
+        if title is None and status == "identified":
+            status = "unidentified"
+
+        combined_text = " ".join(part for part in (title, edition, verbatim) if part)
+        if status == "needs_appraisal" or (
+            combined_text and EXCEPTIONAL.search(combined_text)
+        ):
+            status = "needs_appraisal"
+
+        box_evidence = FrameBookBox(frame_ref=frame.frame_ref, bbox_xyxy=px_box)
+        if status == "unidentified" and panel_like_region(rgb, px_box):
+            reviews.append(
+                Review(
+                    ref_id=uuid5(frame.id, f"vision-panel:{index}"),
+                    reason="Excluded broad low-detail colored panel returned without readable book text.",
+                    evidence=box_evidence,
+                )
+            )
+            continue
+
+        candidate = ValidatedBookProposal(
+            frame=frame,
+            observation_index=index,
+            box=box_evidence,
+            title=title,
+            author=author,
+            publisher=publisher,
+            edition=edition,
+            isbn=isbn,
+            verbatim_text=verbatim,
+            status=status,
+            uncertainty_reason=reason,
+            model=model,
+            processing_ms=processing_ms,
+        )
+
+        duplicate_idx = next(
+            (
+                i
+                for i, prior in enumerate(proposals)
+                if _box_iou(prior.box.bbox_xyxy, px_box) >= 0.85
+            ),
+            None,
+        )
+        if duplicate_idx is not None:
+            if _richness_score(candidate) > _richness_score(proposals[duplicate_idx]):
+                proposals[duplicate_idx] = candidate
+            continue
+
+        proposals.append(candidate)
+
+    return proposals, reviews
+
+
+def _frame_clarity_score(
+    frame: Frame, analysis: dict, *, has_overlap_with_prev: bool = False
+) -> float:
+    quality = analysis.get("quality") or {}
+    blurred = bool(quality.get("blurred"))
+    sharpness = min(float(quality.get("sharpness") or 0.0), 600.0)
+    yolo_count = len(analysis.get("books") or [])
+    score = sharpness + min(yolo_count, 5) * 40.0
+    if not blurred:
+        score += 500.0
+    if yolo_count > 0:
+        score += 600.0
+    if has_overlap_with_prev:
+        score -= 200.0
+    return score
+
+
+def select_representative_frames(
+    frames: Sequence[tuple[Frame, dict, bytes]], budget: int
+) -> list[tuple[Frame, dict, bytes]]:
+    """Select up to `budget` sharp, temporally spread frames covering distinct views."""
+    if budget <= 0 or not frames:
+        return []
+    non_blurred = [
+        item for item in frames if not (item[1].get("quality") or {}).get("blurred")
+    ]
+    pool = list(non_blurred) if len(non_blurred) >= min(budget, 2) else list(frames)
+    if len(pool) <= budget:
+        return pool
+
+    total = len(pool)
+    selected: list[tuple[Frame, dict, bytes]] = []
+    prev_feat: object | None = None
+    feat_cache: dict[UUID, object] = {}
+
+    def frame_features(item: tuple[Frame, dict, bytes]) -> object:
+        frame, _, data = item
+        if frame.id not in feat_cache:
+            feat_cache[frame.id] = features(
+                data, [(0, 0, frame.width_px, frame.height_px)]
+            )
+        return feat_cache[frame.id]
+
+    for bucket_idx in range(budget):
+        start = (bucket_idx * total) // budget
+        end = ((bucket_idx + 1) * total) // budget
+        window = pool[start:end]
+        if not window:
+            continue
+        anchor_feat = prev_feat
+        best = max(
+            window,
+            key=lambda item: _frame_clarity_score(
+                item[0],
+                item[1],
+                has_overlap_with_prev=(
+                    anchor_feat is not None
+                    and len(window) > 1
+                    and align(anchor_feat, frame_features(item)) is not None  # type: ignore[arg-type]
+                ),
+            ),
+        )
+        selected.append(best)
+        prev_feat = frame_features(best)
+
+    return selected
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    message = str(exc).upper()
+    return any(
+        token in message
+        for token in ("429", "RESOURCE_EXHAUSTED", "QUOTA", "RATE_LIMIT", "RATE LIMIT")
+    )
+
+
+def generate_frame_vision_json(
+    image_bytes: bytes, *, model: str, api_key: str, timeout_s: float
+) -> tuple[str, dict]:
+    """Call Gemini multimodal generateContent with a strict JSON schema."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=max(1000, int(timeout_s * 1000))),
+    )
+    contents = types.Content(
+        role="user",
+        parts=[
+            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            types.Part.from_text(text=PROMPT),
+        ],
+    )
+    response = client.models.generate_content(
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=FrameBooksOut,
+            temperature=0.0,
+        ),
+    )
+    raw_text = getattr(response, "text", None)
+    if not raw_text:
+        raise ValueError("Gemini Vision returned an empty response payload.")
+    usage = getattr(response, "usage_metadata", None)
+    usage_info = {
+        "prompt_tokens": getattr(usage, "prompt_token_count", None),
+        "output_tokens": getattr(usage, "candidates_token_count", None),
+        "total_tokens": getattr(usage, "total_token_count", None),
+    }
+    return raw_text, usage_info
+
+
+def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResult:
+    """Run cached, rate-limited Gemini Vision over representative frames of a sweep."""
+    started = perf_counter()
+    model_name = vision_model()
+    rows = store.frame_analyses(sweep_id)
+    total_frames = len(rows)
+
+    if not vision_enabled():
+        reason = (
+            "Gemini Vision is disabled by configuration; using local detector and OCR fallback."
+            if os.environ.get("GEMINI_VISION_ENABLED", "").strip().casefold()
+            in {"0", "false", "no", "off"}
+            else "No Google/Gemini API key configured; using local detector and OCR fallback."
+        )
+        return VisionSweepResult(
+            mode="disabled",
+            model=model_name,
+            frames_total=total_frames,
+            frames_selected=0,
+            frames_succeeded=0,
+            frames_cached=0,
+            frames_failed=0,
+            fallback_reason=reason,
+            processing_ms=round((perf_counter() - started) * 1000, 2),
+        )
+
+    if not rows:
+        return VisionSweepResult(
+            mode="vision",
+            model=model_name,
+            frames_total=0,
+            frames_selected=0,
+            frames_succeeded=0,
+            frames_cached=0,
+            frames_failed=0,
+            processing_ms=round((perf_counter() - started) * 1000, 2),
+        )
+
+    all_frames = [
+        (frame, analysis, store.evidence_bytes(sweep_id, frame))
+        for frame, analysis in rows
+    ]
+    selected = select_representative_frames(all_frames, vision_max_frames())
+    limiter = RateLimiter(vision_rpm())
+    deadline = monotonic() + vision_deadline_s()
+    key_secret = api_key()
+    req_timeout = vision_request_timeout_s()
+
+    results_by_id: dict[
+        UUID, tuple[Frame, bytes, list[ValidatedBookProposal], list[Review], bool]
+    ] = {}
+    errors: list[tuple[Frame, str]] = []
+    quota_hit = False
+    abort_lock = Lock()
+
+    def process_frame(item: tuple[Frame, dict, bytes]) -> None:
+        nonlocal quota_hit
+        frame, _, data = item
+        ckey = cache_key(frame.sha256, model_name)
+        with _CACHE_LOCK:
+            cached = store.cached_vision(ckey)
+        if cached is not None:
+            try:
+                raw_json = cached.get("raw_json") or json.dumps(
+                    {"books": cached.get("books", [])}
+                )
+                latency_ms = float(cached.get("latency_ms") or 0.0)
+                props, revs = validate_frame_response(
+                    raw_json, frame, data, model_name, latency_ms
+                )
+                results_by_id[frame.id] = (frame, data, props, revs, True)
+                return
+            except (ValidationError, ValueError, TypeError):
+                pass
+
+        with abort_lock:
+            if quota_hit:
+                errors.append((frame, "Stopped after Gemini API quota/rate limit."))
+                return
+
+        if not limiter.acquire(deadline):
+            errors.append((frame, "Skipped before Gemini request timeout budget."))
+            return
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if monotonic() >= deadline:
+                errors.append((frame, "Gemini Vision deadline exceeded."))
+                return
+            req_start = perf_counter()
+            try:
+                remaining = max(2.0, min(req_timeout, deadline - monotonic()))
+                raw_json, usage = generate_frame_vision_json(
+                    data, model=model_name, api_key=key_secret, timeout_s=remaining
+                )
+                latency_ms = round((perf_counter() - req_start) * 1000, 2)
+                props, revs = validate_frame_response(
+                    raw_json, frame, data, model_name, latency_ms
+                )
+                payload = {
+                    "raw_json": raw_json,
+                    "usage": usage,
+                    "latency_ms": latency_ms,
+                }
+                with _CACHE_LOCK:
+                    store.save_vision_cache(
+                        ckey, frame.sha256, model_name, PROMPT_VERSION, payload
+                    )
+                results_by_id[frame.id] = (frame, data, props, revs, False)
+                return
+            except (ValidationError, ValueError) as exc:
+                errors.append(
+                    (frame, f"Malformed Gemini Vision payload rejected: {exc}")
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - External SDK raises provider/transport errors outside stdlib.
+                last_exc = exc
+                if _is_quota_error(exc):
+                    with abort_lock:
+                        quota_hit = True
+                    errors.append(
+                        (frame, "Gemini Vision API quota/rate limit reached (429).")
+                    )
+                    return
+                if attempt == 0 and monotonic() + 1.5 < deadline:
+                    sleep(1.0)
+                    continue
+        if last_exc is not None:
+            errors.append(
+                (frame, f"Gemini Vision request failed: {type(last_exc).__name__}.")
+            )
+
+    with ThreadPoolExecutor(max_workers=vision_max_concurrency()) as pool:
+        futures = [pool.submit(process_frame, item) for item in selected]
+        for fut in futures:
+            fut.result()
+
+    ordered_proposals: list[tuple[Frame, bytes, list[ValidatedBookProposal]]] = []
+    reviews: list[Review] = []
+    cached_count = 0
+    for frame, _, _ in selected:
+        if frame.id in results_by_id:
+            f_obj, data, props, revs, from_cache = results_by_id[frame.id]
+            ordered_proposals.append((f_obj, data, props))
+            reviews.extend(revs)
+            if from_cache:
+                cached_count += 1
+
+    for frame, message in errors:
+        reviews.append(
+            Review(
+                ref_id=uuid5(frame.id, "vision-error"),
+                reason=message,
+                frame_ref=frame.frame_ref,
+            )
+        )
+
+    succeeded = len(ordered_proposals)
+    failed = len(selected) - succeeded
+    if succeeded == 0:
+        fallback_msg = (
+            errors[0][1]
+            if errors
+            else "Gemini Vision produced no processed frames; using local detector and OCR fallback."
+        )
+        return VisionSweepResult(
+            mode="fallback",
+            model=model_name,
+            frames_total=total_frames,
+            frames_selected=len(selected),
+            frames_succeeded=0,
+            frames_cached=cached_count,
+            frames_failed=failed,
+            quota_limited=quota_hit,
+            fallback_reason=fallback_msg,
+            reviews=reviews,
+            processing_ms=round((perf_counter() - started) * 1000, 2),
+        )
+
+    mode: Literal["vision", "partial_vision"] = (
+        "partial_vision" if failed > 0 or quota_hit else "vision"
+    )
+    return VisionSweepResult(
+        mode=mode,
+        model=model_name,
+        frames_total=total_frames,
+        frames_selected=len(selected),
+        frames_succeeded=succeeded,
+        frames_cached=cached_count,
+        frames_failed=failed,
+        quota_limited=quota_hit,
+        fallback_reason=(
+            f"Processed {succeeded}/{len(selected)} representative frames; {failed} failed or skipped."
+            if failed > 0
+            else None
+        ),
+        frame_proposals=ordered_proposals,
+        reviews=reviews,
+        processing_ms=round((perf_counter() - started) * 1000, 2),
+    )

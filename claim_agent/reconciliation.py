@@ -1,7 +1,7 @@
 """Conservative association for overlapping views of a shelf."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from uuid import UUID, uuid5
 
@@ -10,8 +10,14 @@ from PIL import Image
 
 from .alignment import Alignment, Box, Features, align, features
 from .book_evidence import panel_like_region
-from .models import Book, Frame, FrameBookBox, Reconciliation, Review
+from .models import Book, Frame, FrameBookBox, Reconciliation, Review, SpineReading
+from .pricing import EXCEPTIONAL, title_key
 from .storage import Storage
+from .vision import (
+    ValidatedBookProposal,
+    VisionSweepResult,
+    analyze_sweep_with_vision,
+)
 
 UNIDENTIFIED = "Identity, dimensions and prices are unsupported by the detector."
 
@@ -203,14 +209,628 @@ def admission_candidates(
     return candidates, reviews
 
 
+def _box_center(box: Box) -> tuple[float, float]:
+    return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+
+def _titles_compatible(existing_title: str | None, candidate_title: str | None) -> bool:
+    if not existing_title or not candidate_title:
+        return True
+    k1, k2 = title_key(existing_title), title_key(candidate_title)
+    if not k1 or not k2:
+        return True
+    if k1 == k2:
+        return True
+    t1, t2 = set(k1.split()), set(k2.split())
+    if t1 <= t2 or t2 <= t1:
+        return True
+    overlap = len(t1 & t2)
+    union = len(t1 | t2)
+    return (overlap / union >= 0.65) if union else True
+
+
+def _titles_same_work(
+    title_a: str | None,
+    author_a: str | None,
+    title_b: str | None,
+    author_b: str | None,
+) -> bool:
+    if not title_a or not title_b:
+        return False
+    k1, k2 = title_key(title_a), title_key(title_b)
+    if not k1 or not k2:
+        return False
+    if k1 != k2:
+        t1, t2 = set(k1.split()), set(k2.split())
+        if not (t1 <= t2 or t2 <= t1):
+            return False
+    if author_a and author_b:
+        a1, a2 = set(title_key(author_a).split()), set(title_key(author_b).split())
+        if a1 and a2 and not (a1 & a2):
+            return False
+    return True
+
+
+def _proposal_richness(
+    title: str | None,
+    author: str | None,
+    publisher: str | None,
+    edition: str | None,
+    isbn: str | None,
+    raw_text: str | None,
+) -> tuple[int, int, int]:
+    return (
+        len(title or ""),
+        sum(bool(v) for v in (title, author, publisher, edition, isbn)),
+        len(raw_text or ""),
+    )
+
+
+def _book_from_proposal(book_id: UUID, prop: ValidatedBookProposal) -> Book:
+    reading = SpineReading(
+        **prop.box.model_dump(),
+        read_bbox_xyxy=prop.box.bbox_xyxy,
+        rotation_degrees=0,
+        raw_text=prop.verbatim_text,
+        engine="Gemini Vision",
+        model=prop.model,
+        uncertainty_reason=prop.uncertainty_reason,
+        processing_ms=prop.processing_ms,
+    )
+    return Book(
+        id=book_id,
+        frame_ref=prop.frame.frame_ref,
+        status=prop.status,
+        title=prop.title,
+        author=prop.author,
+        publisher=prop.publisher,
+        edition=prop.edition,
+        isbn=prop.isbn,
+        observations=[prop.box],
+        spine_reading=reading,
+    )
+
+
+def _merge_proposal(book: Book, prop: ValidatedBookProposal) -> list[Review]:
+    notes: list[Review] = []
+    book.observations.append(prop.box)
+    existing_raw = book.spine_reading.raw_text if book.spine_reading else None
+    existing_score = _proposal_richness(
+        book.title,
+        book.author,
+        book.publisher,
+        book.edition,
+        book.isbn,
+        existing_raw,
+    )
+    new_score = _proposal_richness(
+        prop.title,
+        prop.author,
+        prop.publisher,
+        prop.edition,
+        prop.isbn,
+        prop.verbatim_text,
+    )
+    if (book.title is None and prop.title is not None) or (
+        book.title is not None
+        and prop.title is not None
+        and len(prop.title) > len(book.title)
+        and _titles_compatible(book.title, prop.title)
+    ):
+        book.title = prop.title
+
+    if prop.author and not book.author:
+        book.author = prop.author
+    if prop.publisher and not book.publisher:
+        book.publisher = prop.publisher
+    if prop.edition and not book.edition:
+        book.edition = prop.edition
+    if prop.isbn and not book.isbn:
+        book.isbn = prop.isbn
+
+    if new_score > existing_score:
+        book.spine_reading = SpineReading(
+            **prop.box.model_dump(),
+            read_bbox_xyxy=prop.box.bbox_xyxy,
+            rotation_degrees=0,
+            raw_text=prop.verbatim_text or existing_raw,
+            engine="Gemini Vision",
+            model=prop.model,
+            uncertainty_reason=prop.uncertainty_reason,
+            processing_ms=prop.processing_ms,
+        )
+
+    combined = " ".join(
+        part
+        for part in (
+            book.title,
+            book.edition,
+            book.spine_reading.raw_text if book.spine_reading else None,
+        )
+        if part
+    )
+    if (
+        book.status == "needs_appraisal"
+        or prop.status == "needs_appraisal"
+        or (combined and EXCEPTIONAL.search(combined))
+    ):
+        book.status = "needs_appraisal"
+    elif book.title is not None:
+        book.status = "identified"
+
+    return notes
+
+
+def _fit_neighborhood_box_transform(
+    pairs: list[tuple[Box, Box]],
+) -> tuple[float, float, float, float]:
+    """Fit (sx, sy, tx, ty) mapping source view boxes into target view coordinates."""
+    src_centers = np.array([_box_center(s) for s, _ in pairs], dtype=np.float64)
+    dst_centers = np.array([_box_center(d) for _, d in pairs], dtype=np.float64)
+    src_span_x = float(src_centers[:, 0].max() - src_centers[:, 0].min())
+    src_span_y = float(src_centers[:, 1].max() - src_centers[:, 1].min())
+    dst_span_x = float(dst_centers[:, 0].max() - dst_centers[:, 0].min())
+    dst_span_y = float(dst_centers[:, 1].max() - dst_centers[:, 1].min())
+
+    size_ratios_w = [(d[2] - d[0]) / max(1.0, float(s[2] - s[0])) for s, d in pairs]
+    size_ratios_h = [(d[3] - d[1]) / max(1.0, float(s[3] - s[1])) for s, d in pairs]
+    sx = (
+        dst_span_x / src_span_x
+        if src_span_x >= 40.0 and dst_span_x >= 20.0
+        else float(np.median(size_ratios_w))
+    )
+    sy = (
+        dst_span_y / src_span_y
+        if src_span_y >= 40.0 and dst_span_y >= 20.0
+        else float(np.median(size_ratios_h))
+    )
+    sx = max(0.35, min(3.0, sx))
+    sy = max(0.35, min(3.0, sy))
+    tx = float(np.mean(dst_centers[:, 0] - sx * src_centers[:, 0]))
+    ty = float(np.mean(dst_centers[:, 1] - sy * src_centers[:, 1]))
+    return (sx, sy, tx, ty)
+
+
+def _apply_affine_box(box: Box, transform: tuple[float, float, float, float]) -> Box:
+    sx, sy, tx, ty = transform
+    return (
+        round(box[0] * sx + tx),
+        round(box[1] * sy + ty),
+        round(box[2] * sx + tx),
+        round(box[3] * sy + ty),
+    )
+
+
+def _chain_project(
+    ordered_frames: list[tuple[Frame, bytes]],
+    frame_index: dict[UUID, int],
+    src_frame: Frame,
+    dst_frame: Frame,
+    boxes: list[Box],
+    step_cache: dict[tuple[int, int], np.ndarray | None],
+    feat_cache: dict[int, Features],
+) -> list[Box] | None:
+    src_i = frame_index.get(src_frame.id)
+    dst_i = frame_index.get(dst_frame.id)
+    if src_i is None or dst_i is None or src_i >= dst_i or dst_i - src_i > 6:
+        return None
+    composed = np.eye(3, dtype=np.float64)
+    for idx in range(src_i, dst_i):
+        edge = (idx, idx + 1)
+        if edge not in step_cache:
+            f_a, d_a = ordered_frames[idx]
+            f_b, d_b = ordered_frames[idx + 1]
+            view_a = ShelfView(f_a, d_a, thumbnail(d_a), [])
+            view_b = ShelfView(f_b, d_b, thumbnail(d_b), [])
+            same_dim = (f_a.width_px, f_a.height_px) == (f_b.width_px, f_b.height_px)
+            shift = translation(view_a.gray, view_b.gray) if same_dim else None
+            if shift is not None:
+                dx = round(shift[0] * f_b.width_px / view_b.gray.shape[1])
+                dy = round(shift[1] * f_b.height_px / view_b.gray.shape[0])
+                step_cache[edge] = np.array(
+                    [[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]], dtype=np.float64
+                )
+            else:
+                if idx not in feat_cache:
+                    feat_cache[idx] = features(
+                        d_a, [(0, 0, f_a.width_px, f_a.height_px)]
+                    )
+                if idx + 1 not in feat_cache:
+                    feat_cache[idx + 1] = features(
+                        d_b, [(0, 0, f_b.width_px, f_b.height_px)]
+                    )
+                al = align(feat_cache[idx], feat_cache[idx + 1])
+                step_cache[edge] = (
+                    al.matrix.astype(np.float64) if al is not None else None
+                )
+        mat = step_cache[edge]
+        if mat is None:
+            return None
+        step3 = np.vstack([mat, [0.0, 0.0, 1.0]])
+        composed = step3 @ composed
+    det = float(np.linalg.det(composed[:2, :2]))
+    if not (0.20 <= det <= 5.0):
+        return None
+    mat23 = composed[:2, :].astype(np.float32)
+    projected_boxes: list[Box] = []
+    for x1, y1, x2, y2 in boxes:
+        corners = np.asarray(
+            [[[x1, y1], [x1, y2], [x2, y1], [x2, y2]]], dtype=np.float32
+        )
+        pts = np.asarray(
+            [
+                (
+                    mat23[0, 0] * cx + mat23[0, 1] * cy + mat23[0, 2],
+                    mat23[1, 0] * cx + mat23[1, 1] * cy + mat23[1, 2],
+                )
+                for cx, cy in corners[0]
+            ],
+            dtype=np.float64,
+        )
+        low = pts.min(axis=0)
+        high = pts.max(axis=0)
+        projected_boxes.append(
+            (
+                round(float(low[0])),
+                round(float(low[1])),
+                round(float(high[0])),
+                round(float(high[1])),
+            )
+        )
+    return projected_boxes
+
+
+def _order_consistent(pairs: list[tuple[Box, Box]]) -> bool:
+    """Verify co-occurring matched books preserve left-to-right or top-to-bottom order."""
+    if len(pairs) < 2:
+        return False
+    for i in range(len(pairs)):
+        cx1_s, cy1_s = _box_center(pairs[i][0])
+        cx1_d, cy1_d = _box_center(pairs[i][1])
+        for j in range(i + 1, len(pairs)):
+            cx2_s, cy2_s = _box_center(pairs[j][0])
+            cx2_d, cy2_d = _box_center(pairs[j][1])
+            dx_s, dy_s = cx2_s - cx1_s, cy2_s - cy1_s
+            dx_d, dy_d = cx2_d - cx1_d, cy2_d - cy1_d
+            if abs(dx_s) >= 20 and abs(dx_d) >= 20 and (dx_s * dx_d) < 0:
+                return False
+            if abs(dy_s) >= 20 and abs(dy_d) >= 20 and (dy_s * dy_d) < 0:
+                return False
+    return True
+
+
+@dataclass
+class _VisionTrack:
+    book: Book
+    boxes_by_view: dict[int, Box] = field(default_factory=dict)
+
+
+def _vision_book_review(book: Book, result: VisionSweepResult) -> Review | None:
+    reading = book.spine_reading
+    evidence = book.observations[0] if book.observations else None
+    if book.status == "unidentified":
+        reason_detail = (
+            reading.uncertainty_reason
+            if reading and reading.uncertainty_reason
+            else "Book spine or cover text was unreadable or incomplete in saved frames."
+        )
+        return Review(
+            ref_id=book.id,
+            reason=f"Unidentified physical book ({result.model}): {reason_detail}",
+            evidence=evidence,
+        )
+    missing = [
+        name
+        for name in ("author", "publisher", "edition", "isbn")
+        if getattr(book, name) is None
+    ]
+    if (
+        missing
+        or (reading and reading.uncertainty_reason)
+        or book.status == "needs_appraisal"
+    ):
+        parts = []
+        if book.status == "needs_appraisal":
+            parts.append("Rare/signed/antiquarian marker requires manual appraisal.")
+        if reading and reading.uncertainty_reason:
+            parts.append(reading.uncertainty_reason)
+        if missing:
+            parts.append("Unverified fields: " + ", ".join(missing) + ".")
+        return Review(ref_id=book.id, reason=" ".join(parts), evidence=evidence)
+    return None
+
+
+def _resolve_exclusions(
+    store: Storage,
+    sweep_id: UUID,
+    tracks_boxes: list[tuple[Book, dict[int, Box]]],
+    views: list[ShelfView],
+    duplicate_targets: dict[str, dict[Box, Box]],
+) -> tuple[set[UUID], list[Review]]:
+    with store.connection() as db:
+        exclusions = store.exclusions(db, sweep_id)
+        sources = {
+            exclusion.frame_ref: store.find_frame(db, sweep_id, exclusion.frame_ref)
+            for exclusion in exclusions
+        }
+    excluded_ids: set[UUID] = set()
+    reviews: list[Review] = []
+    for exclusion in exclusions:
+        evidence = FrameBookBox(
+            frame_ref=exclusion.frame_ref, bbox_xyxy=exclusion.bbox_xyxy
+        )
+        target_box = duplicate_targets.get(exclusion.frame_ref, {}).get(
+            exclusion.bbox_xyxy, exclusion.bbox_xyxy
+        )
+        target = FrameBookBox(frame_ref=exclusion.frame_ref, bbox_xyxy=target_box)
+        linked = [
+            book.id
+            for book, _ in tracks_boxes
+            if target in book.observations
+            or any(
+                obs.frame_ref == exclusion.frame_ref
+                and iou(obs.bbox_xyxy, target_box) >= 0.45
+                for obs in book.observations
+            )
+        ]
+        if not linked and views:
+            src_frame = sources[exclusion.frame_ref]
+            src_data = store.evidence_bytes(sweep_id, src_frame)
+            src_view = ShelfView(src_frame, src_data, thumbnail(src_data), [target_box])
+            matched_via_proj: set[UUID] = set()
+            for v_idx, view in enumerate(views):
+                projection = project_tracks(src_view, view, [target_box])
+                if projection is None:
+                    continue
+                (projected,), aligned = projection
+                if aligned is not None and not aligned.supports_new(projected):
+                    pass
+                for book, view_boxes in tracks_boxes:
+                    if (
+                        v_idx in view_boxes
+                        and iou(projected, view_boxes[v_idx]) >= 0.45
+                    ):
+                        matched_via_proj.add(book.id)
+            linked = sorted(matched_via_proj)
+        if len(linked) == 1:
+            excluded_ids.add(linked[0])
+            reason = "Book excluded by spoken confirmation."
+        else:
+            reason = "Spoken exclusion saved, but the marked observation could not be linked to one inventory book."
+        reviews.append(Review(ref_id=exclusion.id, reason=reason, evidence=evidence))
+    return excluded_ids, reviews
+
+
+def _reconcile_vision_sweep(
+    store: Storage, sweep_id: UUID, vision_result: VisionSweepResult
+) -> Reconciliation:
+    views: list[ShelfView] = []
+    tracks: list[_VisionTrack] = []
+    reviews: list[Review] = list(vision_result.reviews)
+    if vision_result.fallback_reason:
+        reviews.append(
+            Review(
+                ref_id=sweep_id,
+                reason=vision_result.fallback_reason,
+            )
+        )
+
+    ordered_frames = [
+        (frame, store.evidence_bytes(sweep_id, frame))
+        for frame, _ in store.frame_analyses(sweep_id)
+    ]
+    frame_index = {frame.id: idx for idx, (frame, _) in enumerate(ordered_frames)}
+    step_cache: dict[tuple[int, int], np.ndarray | None] = {}
+    feat_cache: dict[int, Features] = {}
+
+    for frame, data, proposals in vision_result.frame_proposals:
+        if not proposals:
+            continue
+        view = ShelfView(
+            frame,
+            data,
+            thumbnail(data),
+            [proposal.box.bbox_xyxy for proposal in proposals],
+        )
+        v_idx = len(views)
+        views.append(view)
+
+        # Pass 1: geometric projection from prior views (most recent first per track),
+        # falling back to short intermediate saved-frame chains if direct overlap fails.
+        projected: dict[int, tuple[Box, Alignment | None, Box]] = {}
+        for prev_idx in range(v_idx - 1, -1, -1):
+            needed = [
+                (t_idx, tracks[t_idx].boxes_by_view[prev_idx])
+                for t_idx in range(len(tracks))
+                if t_idx not in projected and prev_idx in tracks[t_idx].boxes_by_view
+            ]
+            if not needed:
+                continue
+            src_boxes = [src_box for _, src_box in needed]
+            proj = project_tracks(views[prev_idx], view, src_boxes)
+            if proj is not None:
+                proj_boxes, aligned = proj
+                for (t_idx, src_box), p_box in zip(needed, proj_boxes, strict=True):
+                    projected[t_idx] = (p_box, aligned, src_box)
+                continue
+            chained = _chain_project(
+                ordered_frames,
+                frame_index,
+                views[prev_idx].frame,
+                frame,
+                src_boxes,
+                step_cache,
+                feat_cache,
+            )
+            if chained is not None:
+                for (t_idx, src_box), p_box in zip(needed, chained, strict=True):
+                    projected[t_idx] = (p_box, None, src_box)
+
+        candidate_sets: list[list[tuple[int, float]]] = []
+        for prop in proposals:
+            p_box = prop.box.bbox_xyxy
+            matches: list[tuple[int, float]] = []
+            for t_idx, (proj_box, aligned, src_box) in projected.items():
+                if not _titles_compatible(tracks[t_idx].book.title, prop.title):
+                    continue
+                overlap = iou(p_box, proj_box)
+                if overlap >= 0.30 and (
+                    aligned is None or aligned.supports_link(src_box, p_box)
+                ):
+                    matches.append((t_idx, overlap))
+            candidate_sets.append(matches)
+
+        claims = Counter(t_idx for matches in candidate_sets for t_idx, _ in matches)
+        matched_obs: dict[int, int] = {}
+        matched_tracks: set[int] = set()
+        for obs_idx, (prop, matches) in enumerate(
+            zip(proposals, candidate_sets, strict=True)
+        ):
+            if len(matches) == 1:
+                t_idx, overlap = matches[0]
+                both_identified = bool(tracks[t_idx].book.title and prop.title)
+                min_iou = 0.38 if both_identified else 0.50
+                if overlap >= min_iou and claims[t_idx] == 1:
+                    matched_obs[obs_idx] = t_idx
+                    matched_tracks.add(t_idx)
+
+        # Pass 2: multi-book structural correspondence across unaligned zoom jumps.
+        for prev_idx in range(v_idx - 1, -1, -1):
+            unmatched_obs = [
+                idx
+                for idx, prop in enumerate(proposals)
+                if idx not in matched_obs and prop.title is not None
+            ]
+            unmatched_prev_tracks = [
+                t_idx
+                for t_idx in range(len(tracks))
+                if t_idx not in matched_tracks
+                and prev_idx in tracks[t_idx].boxes_by_view
+                and tracks[t_idx].book.title is not None
+            ]
+            if len(unmatched_obs) < 2 or len(unmatched_prev_tracks) < 2:
+                continue
+
+            anchor_pairs: list[tuple[int, int]] = []
+            obs_to_prev: dict[int, list[int]] = {}
+            for o_idx in unmatched_obs:
+                prop = proposals[o_idx]
+                obs_to_prev[o_idx] = [
+                    t_idx
+                    for t_idx in unmatched_prev_tracks
+                    if _titles_same_work(
+                        tracks[t_idx].book.title,
+                        tracks[t_idx].book.author,
+                        prop.title,
+                        prop.author,
+                    )
+                ]
+            track_claims = Counter(t for ts in obs_to_prev.values() for t in ts)
+            for o_idx, t_list in obs_to_prev.items():
+                if len(t_list) == 1 and track_claims[t_list[0]] == 1:
+                    anchor_pairs.append((o_idx, t_list[0]))
+
+            if len(anchor_pairs) < 2:
+                continue
+            box_pairs = [
+                (
+                    tracks[t_idx].boxes_by_view[prev_idx],
+                    proposals[o_idx].box.bbox_xyxy,
+                )
+                for o_idx, t_idx in anchor_pairs
+            ]
+            if not _order_consistent(box_pairs):
+                continue
+
+            for o_idx, t_idx in anchor_pairs:
+                matched_obs[o_idx] = t_idx
+                matched_tracks.add(t_idx)
+
+            affine = _fit_neighborhood_box_transform(box_pairs)
+            rem_obs = [idx for idx in range(len(proposals)) if idx not in matched_obs]
+            rem_tracks = [
+                t_idx
+                for t_idx in range(len(tracks))
+                if t_idx not in matched_tracks
+                and prev_idx in tracks[t_idx].boxes_by_view
+            ]
+            if rem_obs and rem_tracks:
+                affine_candidates: list[list[tuple[int, float]]] = []
+                for o_idx in rem_obs:
+                    prop = proposals[o_idx]
+                    cands = []
+                    for t_idx in rem_tracks:
+                        if not _titles_compatible(tracks[t_idx].book.title, prop.title):
+                            continue
+                        proj_box = _apply_affine_box(
+                            tracks[t_idx].boxes_by_view[prev_idx], affine
+                        )
+                        ov = iou(prop.box.bbox_xyxy, proj_box)
+                        if ov >= 0.35:
+                            cands.append((t_idx, ov))
+                    affine_candidates.append(cands)
+                aff_claims = Counter(t for cs in affine_candidates for t, _ in cs)
+                for o_idx, cs in zip(rem_obs, affine_candidates, strict=True):
+                    if len(cs) == 1 and aff_claims[cs[0][0]] == 1:
+                        t_idx = cs[0][0]
+                        matched_obs[o_idx] = t_idx
+                        matched_tracks.add(t_idx)
+
+        # Apply matched links and record new physical books.
+        for obs_idx, prop in enumerate(proposals):
+            if obs_idx in matched_obs:
+                track = tracks[matched_obs[obs_idx]]
+                reviews.extend(_merge_proposal(track.book, prop))
+                track.boxes_by_view[v_idx] = prop.box.bbox_xyxy
+            else:
+                book = _book_from_proposal(
+                    uuid5(frame.id, f"book:{prop.observation_index}"), prop
+                )
+                tracks.append(
+                    _VisionTrack(book=book, boxes_by_view={v_idx: prop.box.bbox_xyxy})
+                )
+
+        for t_idx, (proj_box, _, _) in projected.items():
+            if v_idx not in tracks[t_idx].boxes_by_view:
+                tracks[t_idx].boxes_by_view[v_idx] = proj_box
+
+    excluded_ids, exclusion_reviews = _resolve_exclusions(
+        store,
+        sweep_id,
+        [(track.book, track.boxes_by_view) for track in tracks],
+        views,
+        {},
+    )
+    reviews.extend(exclusion_reviews)
+    books = [track.book for track in tracks if track.book.id not in excluded_ids]
+    for book in books:
+        book_review = _vision_book_review(book, vision_result)
+        if book_review is not None:
+            reviews.append(book_review)
+    return store.publish_reconciliation(
+        sweep_id, Reconciliation(books=books, review_queue=reviews)
+    )
+
+
 def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
     inputs = store.reconciliation_inputs(sweep_id)
     if isinstance(inputs, Reconciliation):
         return inputs
 
+    vision_result = analyze_sweep_with_vision(store, sweep_id)
+    if vision_result.mode in ("vision", "partial_vision"):
+        return _reconcile_vision_sweep(store, sweep_id, vision_result)
+
     tracks: list[Track] = []
     duplicate_targets: dict[str, dict[Box, Box]] = {}
-    reviews: list[Review] = []
+    reviews: list[Review] = list(vision_result.reviews)
+    if vision_result.mode == "fallback" and vision_result.fallback_reason:
+        reviews.append(
+            Review(
+                ref_id=sweep_id,
+                reason=vision_result.fallback_reason,
+            )
+        )
     anchor: ShelfView | None = None
     for frame, observations in inputs:
         if not observations:

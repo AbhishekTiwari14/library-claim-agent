@@ -104,6 +104,14 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS item_tracking (
                     sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id), reviews TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS vision_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    frame_sha256 TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -341,6 +349,56 @@ class Storage:
             )
             for row in rows
         ]
+
+    def frame_analyses(self, sweep_id: UUID) -> list[tuple[Frame, dict]]:
+        key = (str(sweep_id),)
+        with self.connection() as db:
+            self.sweep_row(db, sweep_id)
+            if not db.execute(
+                "SELECT 1 FROM capture_ends WHERE sweep_id = ?", key
+            ).fetchone():
+                raise HTTPException(409, "End the sweep before reconciling books.")
+            rows = db.execute(
+                "SELECT frames.*, frame_analysis.result FROM frames "
+                "LEFT JOIN frame_analysis ON frames.id = frame_analysis.frame_id "
+                "WHERE sweep_id = ? ORDER BY captured_at, frames.id",
+                key,
+            ).fetchall()
+        if any(row["result"] is None for row in rows):
+            raise HTTPException(
+                409, "Analyze all saved frames before reconciling books."
+            )
+        return [(Frame(**dict(row)), json.loads(row["result"])) for row in rows]
+
+    def cached_vision(self, cache_key: str) -> dict | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT result FROM vision_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+        return json.loads(row["result"]) if row else None
+
+    def save_vision_cache(
+        self,
+        cache_key: str,
+        frame_sha256: str,
+        model: str,
+        prompt_version: str,
+        result: dict,
+    ) -> None:
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO vision_cache (cache_key, frame_sha256, model, prompt_version, result, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(cache_key) DO UPDATE SET result=excluded.result, created_at=excluded.created_at",
+                (
+                    cache_key,
+                    frame_sha256,
+                    model,
+                    prompt_version,
+                    json.dumps(result),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
 
     def publish_reconciliation(
         self, sweep_id: UUID, inventory: Reconciliation
