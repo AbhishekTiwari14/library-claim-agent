@@ -60,6 +60,12 @@ In the browser, **End sweep** stops capture, waits for frame analysis, reconcile
 
 The matcher checks overlap using translation or a local visual-feature affine fit. Ambiguous box links and observations with inadequate feature support go to evidence-linked review. The browser shows provisional frame counts during capture. The reconciled count can be lower than the true count.
 
+## Non-book inventory
+
+After End sweep, the existing local COCO detector checks the first saved frame for supported household categories. The packet and HTML report link each item to that original frame. The JSON also contains its original-pixel box and detector confidence. This slice scans one frame per sweep. Non-book cross-frame tracking and valuations are open.
+
+To record visible artwork, call `POST /api/sweeps/{sweep_id}/items/artwork` with `frame_ref`, `bbox_xyxy` (`[left, top, right, bottom]` in original pixels), and `category` (`artwork` or `portrait`). The item enters appraisal by default. Send `print_confirmed: true` only when the user explicitly confirms it is a print. Reuse the frame and box to update the same item. A confirmed print remains unpriced in this slice.
+
 ## Measure a spine from a saved frame
 
 During capture, include a rectangle with measured width and height. Keep its face flush with the spine in the same frame and make all four corners of both shapes visible. After **End sweep**, choose **Measure book spines**. Select a book and one of its linked frames, enter the rectangle's dimensions in centimetres and confirm the shared plane.

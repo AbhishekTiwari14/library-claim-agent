@@ -7,6 +7,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
+    StrictBool,
     StringConstraints,
 )
 
@@ -176,6 +177,24 @@ class Item(BaseModel):
     status: Literal["priced", "range", "needs_appraisal"] | None = None
     replacement_cost: PriceRange = Field(default_factory=PriceRange)
     confidence: float | None = None
+    bbox_xyxy: tuple[int, int, int, int] | None = None
+    category_source: Literal["YOLOv10n COCO", "user"] | None = None
+    print_confirmed: bool | None = None
+
+
+ART_CATEGORIES = {"artwork", "portrait"}
+
+
+class ArtworkObservation(Input):
+    frame_ref: str
+    bbox_xyxy: tuple[int, int, int, int]
+    category: Literal["artwork", "portrait"]
+    print_confirmed: StrictBool | None = None
+
+
+class ItemDetection(BaseModel):
+    items: list[Item]
+    processing_ms: float
 
 
 class Totals(BaseModel):

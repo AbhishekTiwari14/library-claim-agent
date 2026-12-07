@@ -2,7 +2,7 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlsplit
 
-from .models import Book, Item, Packet, Price, Totals
+from .models import ART_CATEGORIES, Book, Item, Packet, Price, Totals
 
 
 def accepted_price(price: Price, currency: str, market: str, condition: str) -> bool:
@@ -33,6 +33,7 @@ def calculate_totals(
         cost = item.replacement_cost
         if (
             item.status in {"priced", "range"}
+            and (item.category not in ART_CATEGORIES or item.print_confirmed is True)
             and cost.low is not None
             and cost.high is not None
         ):
@@ -115,6 +116,26 @@ def report_html(packet_json: str) -> str:
         + "</li>"
         for r in packet.review_queue
     )
+    item_rows = "".join(
+        f"<tr><td>{item.id}</td><td>{escape(item.category or '')}</td>"
+        f'<td><a href="{escape(item.frame_ref)}">Open item frame</a></td>'
+        + (
+            "<td>Appraisal required</td>"
+            if item.status == "needs_appraisal"
+            else "<td>User confirmed print. Unpriced</td>"
+            if item.print_confirmed is True
+            else "<td>Unpriced</td>"
+        )
+        + "</tr>"
+        for item in packet.items
+    )
+    item_table = (
+        "<table><caption>Non-book inventory</caption><thead><tr><th>Item ID</th>"
+        "<th>Category</th><th>Evidence</th><th>Valuation</th></tr></thead>"
+        f"<tbody>{item_rows}</tbody></table>"
+        if item_rows
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Library claim packet</title></head>
 <body><h1>Library claim packet</h1>
@@ -128,6 +149,7 @@ Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <thead><tr><th>Book ID</th><th>Status</th><th>Title</th><th>Author</th><th>Publisher</th><th>Evidence</th>
 <th>Spine dimensions</th><th>New replacement</th><th>Used market</th></tr></thead>
 <tbody>{rows}</tbody></table>
+{item_table}
 <h2>Review queue</h2><ul>{reviews}</ul>
 <p>Room and shelf run measurements are unavailable in this export.</p>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>

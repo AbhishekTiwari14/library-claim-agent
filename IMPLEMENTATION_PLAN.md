@@ -61,7 +61,8 @@ The Android handset check passed. The user heard the greeting, interrupted it mi
 - [ ] Run blur/brightness/glare/occlusion checks.
 - [ ] Save frames and metadata.
 - [ ] Detect books, including horizontal stacks.
-- [ ] Detect non-book objects.
+- [x] Verify first-frame detection and export of a supported non-book category on a desk fixture.
+- [ ] Evaluate non-book detection and counting across the room sweep.
 - [x] Reconcile conservatively across translated overlapping frames and queue ambiguous links for review (verified with explicit fixtures and a portable export).
 - [x] Recover evidence-linked books across a tested viewpoint and scale change (Android replay counted two of five, with eight observations in review).
 - [x] Run reconciliation on End sweep before opening the browser packet and ZIP links.
@@ -99,7 +100,8 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 - [ ] Label converted values; do not silently substitute them for local listings.
 - [ ] Retrieve local prices for same 10 books in second country.
 - [ ] Route rare/signed/antiquarian books to appraisal.
-- [ ] Retrieve exact or range values for non-book objects; unknown artwork goes to appraisal.
+- [x] Route user-recorded artwork and portraits to appraisal until a print is explicitly confirmed.
+- [ ] Retrieve source-backed exact or range values for eligible non-book items.
 - [ ] Compare 15 books with hand-checked prices.
 
 **Exit condition:** every included value has provenance and price evaluation is recorded.

@@ -202,6 +202,12 @@ byId("end").onclick = async () => {
         finishMessage = "Sweep ended. Book pricing unavailable.";
       }
     }
+    status("capture", "Checking non-book items…");
+    try {
+      await request(session.base + "/detect-items", { method: "POST" }, 30000);
+    } catch {
+      finishMessage += " Non-book detection unavailable.";
+    }
     byId("packet").href = session.base + "/packet";
     byId("export").href = session.base + "/export";
     byId("measure").href = session.base + "/measure";

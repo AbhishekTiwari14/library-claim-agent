@@ -25,7 +25,25 @@ def model() -> ort.InferenceSession:
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
-def detect_books(data: bytes) -> list[dict]:
+ITEM_CLASSES = {
+    39: "bottle",
+    41: "cup",
+    56: "chair",
+    57: "sofa",
+    58: "potted plant",
+    60: "table",
+    62: "television",
+    63: "laptop",
+    64: "computer mouse",
+    65: "remote control",
+    66: "keyboard",
+    68: "microwave",
+    72: "refrigerator",
+    75: "vase",
+}
+
+
+def detect_categories(data: bytes, classes: dict[int, str]) -> list[dict]:
     with Image.open(BytesIO(data)) as source:
         width, height = source.size
         scale = 640 / max(width, height)
@@ -38,17 +56,26 @@ def detect_books(data: bytes) -> list[dict]:
     canvas.paste(resized, (left, top))
     pixels = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None] / 255
     predictions = model().run(["output0"], {"images": pixels})[0][0]
-    books = []
+    objects = []
     for x1, y1, x2, y2, score, label in predictions:
-        if int(label) != 73 or score < 0.25:  # COCO zero-based book class
+        category = classes.get(int(label))
+        if category is None or score < 0.25:
             continue
         x = np.clip((np.array([x1, x2]) - left) * width / resized.width, 0, width)
         y = np.clip((np.array([y1, y2]) - top) * height / resized.height, 0, height)
         box = [round(float(v)) for v in (x[0], y[0], x[1], y[1])]
         if box[2] > box[0] and box[3] > box[1]:
-            books.append(
-                {"bbox_xyxy": box, "confidence": float(score), "status": "unidentified"}
+            objects.append(
+                {"bbox_xyxy": box, "confidence": float(score), "category": category}
             )
+    return objects
+
+
+def detect_books(data: bytes) -> list[dict]:
+    books = detect_categories(data, {73: "book"})
+    for book in books:
+        del book["category"]
+        book["status"] = "unidentified"
     return books
 
 

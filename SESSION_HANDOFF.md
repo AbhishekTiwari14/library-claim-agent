@@ -3,6 +3,27 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Non-book inventory and appraisal
+
+End sweep runs local YOLOv10n on the earliest saved frame using the existing 640 × 640 input and a 0.25 confidence threshold. The non-book allowlist covers common COCO household categories. SQLite stores stable IDs keyed to the frame, category and box. The JSON keeps original-pixel coordinates and confidence, the HTML links to the saved frame, and unpriced items are excluded from financial totals. One-frame scope limits duplicates across views and can miss objects shown later.
+
+The real detector used a privacy-safe 795 × 1030 crop of pilot frame `ed2ef607-4623-46ea-b757-2d5479d711c2`, with people and documents outside the crop. Desktop Chrome ran End sweep against isolated storage with the cropped JPEG supplied as fixture media. The detector found one visible remote control, score 0.379, box `[270, 284, 452, 356]`. It exported no category for the other visible desk objects. Detection and persistence took 354.09 ms, with zero provider cost. The packet had null material, brand/model, dimensions and price for the remote. Its evidence link opened in the extracted HTML and the image matched the uploaded bytes. [Desk overlay](data/non-book-desk/desk-overlay.png) · [Browser ZIP](data/non-book-desk/browser-desk.zip)
+
+The evidence-linked synthetic portrait entered appraisal with no price. An explicit Boolean print confirmation updated the same item and survived a retry that omitted confirmation. The confirmed print remained unpriced. The totals function excluded a supplied range for unconfirmed artwork. Other fixtures covered unrelated frames, out-of-bounds boxes, stable detected-item IDs, persistence and export after detector failure. This slice accepts artwork observations and confirmation through the API.
+
+```powershell
+.venv\Scripts\python.exe data\non-book-desk\verify_browser.py
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_items.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All three focused tests passed. The full suite passed all 38 tests in 50.417 seconds. Ruff lint and formatting, mypy, the browser script syntax check and the staged whitespace check passed. Sourced non-book pricing, automatic artwork detection and whole-room item coverage remain open.
+
 ## Five-book pilot diagnosis
 
 Pilot sweep `1f7d2184-4f85-40cf-925d-fe84c3767b7f` saved 11 original 1080 × 1920 frames. `adb pull /sdcard/Download/sweep-1f7d2184-4f85-40cf-925d-fe84c3767b7f.zip data/pilot-diagnosis/original-app.zip` retrieved the original Android download. The archive passed its CRC check. All 11 frame files matched the packet's SHA-256 digests and the bytes on disk. Full ZIP SHA-256 `93b4cb8d5b03f515c91cef2135beb45826a8525b07b8efc90a125659782a0d60`. Private captures and diagnosis artifacts are under ignored `data/`.
@@ -30,6 +51,25 @@ Fresh isolated replay through `/frames`, `/analysis/{frame_id}`, `/complete`, `/
 The 16 holds consist of eight repeat B01 boxes, one individual B03 box and seven multi-book proposals. The next diagnostic is to inspect alignment for frame 11's B03 box and separately evaluate individual-book detection on group proposals.
 
 The first full test run hit a missing microphone fixture chunk and a Windows `server.log` cleanup lock. The unchanged serial rerun passed all 35 tests in 54.264 seconds. The launcher syntax and staged whitespace checks passed.
+
+### Pilot crop specialist experiment closed
+
+Replayed all seven saved multi-book proposals offline, on six distinct frames. Each crop used 10% padding per axis, with a 24-pixel minimum per side and clipping at the original frame boundaries. Manually marked visible spine faces on the raw crops before running inference. Used the existing pretrained YOLOv8n spine checkpoint with CPU inference, 640 × 640 input, confidence 0.25 and NMS IoU 0.70. Kept the saved YOLOv10n baseline boxes and its 0.25 threshold. Scored in descending confidence with one prediction per spine at IoU ≥ 0.50. A prediction covering at least half of two manual boxes did not qualify as distinct. [Frozen annotations](data/pilot-specialist/manual.json) · [Per-crop predictions and runtime](data/pilot-specialist/results.json)
+
+| Target | Valid specialist boxes / annotated crops | Evidence |
+|---|---:|---|
+| B02 | 1 / 7 | Frame 9, IoU 0.504. The box covers only the lower part of the visible spine. |
+| B04 | 0 / 2 | Frame 7 produced a partial box at IoU 0.400, counted as extra. |
+| B05 | 0 / 2 | No distinct match. The frame 7 extra also crossed into this spine. |
+
+The seven original group regions had zero distinct matches on these crops. The specialist returned three predictions. Two matched, including a B03 box on frame 7, and one was extra. No specialist prediction covered at least half of two manual boxes, and no pair of specialist boxes within a crop reached IoU 0.50. Five crops returned no boxes. Warm CPU inference took 2,138.32 ms across seven crops, ranging from 196.77 to 679.73 ms. Model load took 746.30 ms and first inference took 6,493.27 ms. API cost was zero. [Stack overlay](data/pilot-specialist/crop-04-overlay.jpg) · [B02 overlay](data/pilot-specialist/crop-06-overlay.jpg)
+
+```powershell
+$env:YOLO_CONFIG_DIR = Join-Path (Get-Location).Path 'data\mixed-shelf-benchmark\ultralytics'
+& "$env:TEMP\cozmo-desk-spine\Scripts\python.exe" data\pilot-specialist\compare_crops.py "$env:TEMP\cozmo-spine.pt"
+```
+
+The crop approach did not recover the stacked books or reliably recover B02. Keep it offline and close crop tuning on this pilot. Continue with the outstanding assignment features, including the non-book appraisal path and whole-room evaluation when the room is available.
 
 ## M6 manual spine calibration
 

@@ -17,6 +17,7 @@ from .models import (
     Frame,
     FrameBookBox,
     Identification,
+    Item,
     Packet,
     Reconciliation,
     Review,
@@ -69,6 +70,11 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS spine_measurements (
                     sweep_id TEXT NOT NULL REFERENCES sweeps(id), book_id TEXT NOT NULL,
                     result TEXT NOT NULL, PRIMARY KEY (sweep_id, book_id)
+                );
+                CREATE TABLE IF NOT EXISTS items (
+                    id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL, frame_ref TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    FOREIGN KEY(sweep_id, frame_ref) REFERENCES frames(sweep_id, frame_ref)
                 );
             """)
 
@@ -309,6 +315,47 @@ class Storage:
                 (str(sweep_id), str(book_id), result.model_dump_json()),
             )
 
+    def item_detection_frame(self, sweep_id: UUID) -> Frame | None:
+        key = (str(sweep_id),)
+        with self.connection() as db:
+            self.sweep_row(db, sweep_id)
+            if not db.execute(
+                "SELECT 1 FROM capture_ends WHERE sweep_id = ?", key
+            ).fetchone():
+                raise HTTPException(
+                    409, "End the sweep before detecting non-book items."
+                )
+            row = db.execute(
+                "SELECT * FROM frames WHERE sweep_id = ? ORDER BY captured_at, id LIMIT 1",
+                key,
+            ).fetchone()
+        return Frame(**dict(row)) if row else None
+
+    def save_items(self, sweep_id: UUID, items: list[Item]) -> list[Item]:
+        saved = []
+        with self.connection(write=True) as db:
+            for item in items:
+                if item.print_confirmed is None:
+                    prior = db.execute(
+                        "SELECT result FROM items WHERE id = ? AND sweep_id = ?",
+                        (str(item.id), str(sweep_id)),
+                    ).fetchone()
+                    if prior:
+                        saved.append(Item.model_validate_json(prior["result"]))
+                        continue
+                db.execute(
+                    "INSERT INTO items VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET result=excluded.result",
+                    (
+                        str(item.id),
+                        str(sweep_id),
+                        item.frame_ref,
+                        item.model_dump_json(),
+                    ),
+                )
+                saved.append(item)
+        return saved
+
     def packet(self, sweep_id: UUID) -> Packet:
         key = (str(sweep_id),)
         with self.connection() as db:
@@ -338,6 +385,12 @@ class Storage:
                     key,
                 )
             }
+            items = [
+                Item.model_validate_json(row["result"])
+                for row in db.execute(
+                    "SELECT result FROM items WHERE sweep_id = ? ORDER BY rowid", key
+                )
+            ]
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows
@@ -367,6 +420,15 @@ class Storage:
                         ref_id=book.id, reason=NO_REFERENCE, frame_ref=book.frame_ref
                     )
                 )
+        for item in items:
+            reason = (
+                "Artwork or portrait requires appraisal until the user confirms it is a print."
+                if item.status == "needs_appraisal"
+                else "No sourced non-book replacement value is available."
+            )
+            reviews.append(
+                Review(ref_id=item.id, reason=reason, frame_ref=item.frame_ref)
+            )
         return Packet(
             sweep=Sweep(
                 **dict(sweep),
@@ -376,9 +438,9 @@ class Storage:
             frames=frames,
             room=Room(),
             books=books,
-            items=[],
+            items=items,
             review_queue=reviews,
             totals=calculate_totals(
-                books, [], currency=sweep["currency"], market=sweep["country"]
+                books, items, currency=sweep["currency"], market=sweep["country"]
             ),
         )
