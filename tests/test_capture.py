@@ -251,3 +251,57 @@ class CaptureApiTest(unittest.TestCase):
         self.assertIn("Greet", session.inputs[0])
         self.assertIn("INR", session.inputs[0])
         self.assertEqual(session.inputs[1:], [b"\x12\x34"])
+
+    def test_final_summary_endpoint_and_spoken_summary_websocket(self):
+        frame = self.client.post(
+            self.base + "/frames",
+            data={"captured_at": CAPTURED},
+            files={"image": ("fixture.png", fixture_image(), "image/png")},
+        ).json()
+        self.client.post(
+            self.base + "/books",
+            json={
+                "frame_ref": frame["frame_ref"],
+                "status": "unidentified",
+                "review_reason": "Spine illegible.",
+            },
+        ).raise_for_status()
+        summary = (
+            self.client.get(self.base + "/summary").raise_for_status().json()["summary"]
+        )
+        self.assertIn("Claim summary for IN in INR.", summary)
+        self.assertIn("Books: 1 physical, 0 identified, 1 unidentified.", summary)
+        self.assertIn("1 inventory lines are excluded from financial totals.", summary)
+        self.assertIn("Room floor and wall areas are currently unmeasured.", summary)
+        self.assertIn("Review queue items: 2.", summary)
+
+        with (
+            patch.dict(os.environ, GOOGLE_API_KEY="", GEMINI_API_KEY=""),
+            self.client.websocket_connect(
+                self.base + "/summary-voice", headers=self.headers
+            ) as ws,
+        ):
+            payload = ws.receive_json()
+            self.assertEqual(payload["type"], "unavailable")
+            self.assertEqual(payload["summary"], summary)
+
+        session = SimulatedSession()
+
+        @asynccontextmanager
+        async def connect(key):
+            self.assertEqual(key, "fixture-key")
+            yield session
+
+        with (
+            patch.dict(os.environ, GOOGLE_API_KEY="fixture-key"),
+            patch("claim_agent.voice.open_session", connect),
+            self.client.websocket_connect(
+                self.base + "/summary-voice", headers=self.headers
+            ) as ws,
+        ):
+            ready = ws.receive_json()
+            self.assertEqual(ready["type"], "ready")
+            self.assertEqual(ready["summary"], summary)
+            self.assertEqual(ws.receive_bytes(), b"hi")
+            self.assertEqual(ws.receive_json()["type"], "done")
+        self.assertIn(summary, session.inputs[0])

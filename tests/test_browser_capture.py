@@ -216,6 +216,7 @@ class BrowserCaptureTest(unittest.TestCase):
         page.get_by_label("The measured walls meet at a corner").check()
         page.get_by_role("button", name="Save room confirmations").click()
         expect(page.locator("#room-result")).to_contain_text("Estimated floor area")
+        expect(page.locator("#room-result")).to_contain_text("ft²")
         page.reload()
         expect(page.locator("#room-result")).to_contain_text("Gross wall area")
         with page.expect_download() as event:

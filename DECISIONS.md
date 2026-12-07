@@ -103,10 +103,14 @@ The matcher first checks translation and then uses mutual SIFT matches and a RAN
 
 ## D-015 — Local OCR from reconciled frame evidence
 
-End sweep calls a separate Tesseract stage after reconciliation. OCR reads the primary saved box and records the inner text window, rotation and raw text. The inner window reduces interference from neighboring spines. A conservative text filter leaves unsupported fields empty and attaches a review reason. A blank, failed or timed-out read preserves the inventory line and export. The stage stores a separate snapshot with the same inventory IDs and observations.
+End sweep calls a separate Tesseract stage after reconciliation. OCR selects the sharpest valid saved observation for each book (normalized inner-crop Laplacian variance), reads its inner text window, and records the exact observation `frame_ref`, original box, inner text window, rotation and raw text in `spine_reading` while leaving `book.frame_ref` on the primary reconciled frame. A conservative text filter leaves unsupported fields empty and attaches a review reason. A blank, failed or timed-out read preserves the inventory line and export. The stage stores a separate snapshot with the same inventory IDs and observations.
 
 ## D-016 — First India/INR book valuation
 
 The first valuation stage uses independent Bookscape new and Bookchor used lookups. It reads current product offers and accepts only available English print listings with explicit condition and India/INR provenance. Matching uses the title and supported qualifiers. Multiple qualifying ISBN or binding variants without a resolved match go to review. Offer identifiers never fill the captured edition or ISBN.
 
 Existing appraisal flags, collectible text markers and verified offers at or above INR 10,000 exclude both prices. The threshold is a provisional review policy for this slice. A missing offer changes only its own amount. The packet sums accepted offers independently and End sweep still exposes export when lookup fails.
+
+## D-017 — Deterministic final summary and spoken readback
+
+After End sweep finishes downstream stages, `GET /api/sweeps/{sweep_id}/summary` generates a deterministic spoken summary strictly from the validated `Packet` (`totals`, `room`, `items`, `review_queue`), explicitly stating excluded lines and unmeasured/unknown room or shelf dimensions. When a server Gemini key is configured, `WS /api/sweeps/{sweep_id}/summary-voice` streams 24 kHz PCM playback of that exact summary over the same origin (`wss://` over Tailscale Serve), while unkeyed runs keep the written summary visible without blocking packet download.

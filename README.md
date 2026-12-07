@@ -4,17 +4,24 @@ Start a sweep in your browser, confirm the country and currency, and save timest
 
 ## Run locally
 
-From the project directory on Windows with Python 3.12 installed:
+From the project directory on Windows with Python 3.12 and pip installed:
 
 ```powershell
 py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 New-Item -ItemType Directory -Force models | Out-Null
 curl.exe -fLsS https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx -o models/yolov10n.onnx
+if ($LASTEXITCODE -ne 0) { throw 'YOLO weights download failed' }
+$weightsSha = (Get-FileHash models/yolov10n.onnx -Algorithm SHA256).Hash
+if ($weightsSha -ne 'a77dd863933f184a19e84361c64b788228a7c7dacc2c78939239a96ad3efca3b') {
+    throw 'Unexpected YOLO weights checksum'
+}
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgent.ps1
 ```
 
 Open the [sweep screen](http://localhost:8000/) or [interactive API](http://localhost:8000/docs). FastAPI serves the page, uploads and voice WebSocket on port 8000. SQLite metadata and original uploads live in `data/` by default. To use a different directory, set `$env:LIBRARY_CLAIM_DATA` before starting the server.
+
+If `py -3.12` cannot find Python, invoke the Python 3.12 executable by its full path to create the virtual environment. Browser capture can run with the blank settings in [.env.example](.env.example). Its Gemini settings are optional and the Windows launcher can read them from a local `.env` file.
 
 ### Optional live voice
 
@@ -27,7 +34,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgen
 
 **Start sweep** requests the rear-facing camera and microphone independently. With voice connected, the guide receives microphone audio, greets the user and answers spoken questions. Evidence images stay on the M2 path. When voice is unavailable, the screen gives a reason, releases the microphone and continues camera capture.
 
-The first frame is taken when the preview is playing. By default the next is scheduled eight seconds after acknowledgement. When analysis flags a clearly blurred view, the guide asks you to hold the camera steady and schedules a follow-up in four seconds. The screen shows the request if voice is unavailable. Both frames are saved and analyzed. The canvas uses the stream's actual pixel dimensions, including after a change of orientation. Each acknowledged frame has a size and link. A failed upload offers **Retry upload** with the same bytes, timestamp and ID. **End sweep** releases media, waits for the current upload, then records the capture duration. If ending fails, the screen offers **Retry end sweep**. A frame upload creates zero books.
+The first frame is taken when the preview is playing. By default the next is scheduled four seconds after acknowledgement. When analysis flags a clearly blurred view, the guide asks you to hold the camera steady and schedules a follow-up in 2.5 seconds. The screen shows the request if voice is unavailable. Both frames are saved and analyzed. The canvas uses the stream's actual pixel dimensions, including after a change of orientation. Each acknowledged frame has a size and link. A failed upload offers **Retry upload** with the same bytes, timestamp and ID. **End sweep** releases media, waits for the current upload, then records the capture duration. If ending fails, the screen offers **Retry end sweep**. A frame upload creates zero books.
 
 With voice connected, say **“exclude the book on the left”** or **“exclude book number two”** using the numbers on the current analyzed view. The guide asks for a number when position is ambiguous. Say **“confirm exclusion”** within 30 seconds to record it, or **“cancel exclusion”** to clear the request. The visible observation disappears after confirmation. Reconciliation removes the corresponding physical book when the selected evidence links to one track. The ZIP retains the selected frame and box with the confirmation. An unresolved link is flagged for review. Raw voice transcripts are used in memory for the supported phrases.
 
@@ -36,7 +43,11 @@ With voice connected, say **“exclude the book on the left”** or **“exclude
 1. Start the Windows server on port 8000. On the Android phone enable Developer options and USB debugging, unlock it and connect it with a data-capable USB cable. Open Chrome on the phone and accept its USB debugging authorization prompt when it appears.
 2. In Windows Chrome open `chrome://inspect/#devices` and enable **Discover USB devices**. Once the handset appears, select **Port forwarding** and enable forwarding.
 3. Enter **8000** for the device port and **127.0.0.1:8000** for the computer address. Select **Done**. On the phone open **http://localhost:8000/** in Chrome and press **Start sweep**. Allow camera and microphone when prompted. [Chrome USB forwarding instructions](https://developer.chrome.com/docs/devtools/remote-debugging/local-server)
-4. For the handset check, open an acknowledged frame and inspect its dimensions. With the key configured, interrupt the spoken greeting with “Which part of the room should I show after the shelves?” Listen for queued speech to stop and for an answer to that question. End the sweep and open its packet to check the frame reference and zero book count.
+4. For the handset check, open an acknowledged frame and inspect its dimensions. With the key configured, interrupt the spoken greeting with “Which part of the room should I show after the shelves?” Listen for queued speech to stop and for an answer to that question. End the sweep and open its packet to check the frame references and review queue.
+
+### Android Chrome over private HTTPS
+
+With both devices on the same Tailscale network, leave Uvicorn on loopback. On Windows start Tailscale Serve from a separate terminal with `tailscale serve 8000` (or use `'C:\Program Files\Tailscale\tailscale.exe'` with PowerShell's call operator `&`). If the CLI requests HTTPS approval, follow the URL it prints and rerun the command when prompted. Open the HTTPS URL printed by Serve in Android Chrome. The voice socket uses the same host with `wss://`. Tailscale Serve is tailnet-only. See [SESSION_HANDOFF.md](SESSION_HANDOFF.md) for local verification notes.
 
 ## From frame to export
 
@@ -58,7 +69,7 @@ To retry a request after a lost response, generate and supply the same UUID on e
 
 ## Reconcile provisional book observations
 
-In the browser, **End sweep** stops capture, waits for frame analysis, reconciles books, reads the saved spines and checks prices before unlocking the packet and ZIP download. If reconciliation fails, use **Retry reconciliation** after checking the server. API callers can end capture, call `POST /api/sweeps/{sweep_id}/analysis/{frame_id}` for any saved frame without an analysis, then call `POST /api/sweeps/{sweep_id}/reconcile`, `POST /api/sweeps/{sweep_id}/identify` and `POST /api/sweeps/{sweep_id}/price` in order. Repeating the frame upload, analysis or reconciliation preserves the count. Use this path on sweeps without manually entered books.
+In the browser, **End sweep** stops capture, waits for frame analysis, reconciles books, reads the saved spines and checks prices before unlocking the packet and ZIP download, then displays and speaks a deterministic summary of the validated packet when live voice is configured. If reconciliation fails, use **Retry reconciliation** after checking the server. API callers can end capture, call `POST /api/sweeps/{sweep_id}/analysis/{frame_id}` for any saved frame without an analysis, then call `POST /api/sweeps/{sweep_id}/reconcile`, `POST /api/sweeps/{sweep_id}/identify`, `POST /api/sweeps/{sweep_id}/price` and `GET /api/sweeps/{sweep_id}/summary` in order. Repeating the frame upload, analysis or reconciliation preserves the count. Use this path on sweeps without manually entered books.
 
 The matcher checks overlap using translation or a local visual-feature affine fit. Ambiguous box links and observations with inadequate feature support go to evidence-linked review. The browser shows provisional frame counts during capture. The reconciled count can be lower than the true count.
 
@@ -109,6 +120,7 @@ The sweep capture time is the earliest submitted frame timestamp. An explicitly 
 ## Verification
 
 ```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 .venv\Scripts\ruff.exe check claim_agent tests
 .venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests

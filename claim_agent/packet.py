@@ -274,3 +274,54 @@ Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <h2>Review queue</h2><ul>{reviews}</ul>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>
 """
+
+
+def final_summary(packet: Packet) -> str:
+    """Build a deterministic spoken summary strictly from the validated packet."""
+    sweep, totals, room = packet.sweep, packet.totals, packet.room
+    parts = [
+        f"Claim summary for {sweep.country} in {sweep.currency}.",
+        f"Books: {totals.book_count} physical, {totals.books_identified} identified, {totals.books_unidentified} unidentified.",
+        f"Included book replacement total: {sweep.currency} {totals.books_replacement_cost:.2f}; used value: {sweep.currency} {totals.books_used_value:.2f}.",
+    ]
+    if packet.items:
+        if totals.items_replacement_cost_high > 0:
+            parts.append(
+                f"Non-book items: {len(packet.items)} recorded, included replacement range "
+                f"{sweep.currency} {totals.items_replacement_cost_low:.2f} to {totals.items_replacement_cost_high:.2f}."
+            )
+        else:
+            parts.append(
+                f"Non-book items: {len(packet.items)} recorded, none included in financial totals."
+            )
+    else:
+        parts.append("Non-book items: 0 recorded.")
+    if totals.excluded_from_totals:
+        parts.append(
+            f"{totals.excluded_from_totals} inventory lines are excluded from financial totals."
+        )
+    if (
+        room.floor_area_m2 is not None
+        and room.wall_area_m2 is not None
+        and room.floor_area_ft2 is not None
+        and room.wall_area_ft2 is not None
+    ):
+        parts.append(
+            f"Room floor area: {room.floor_area_m2:.2f} square metres ({room.floor_area_ft2:.2f} square feet). "
+            f"Gross wall area: {room.wall_area_m2:.2f} square metres ({room.wall_area_ft2:.2f} square feet)."
+        )
+    else:
+        parts.append("Room floor and wall areas are currently unmeasured.")
+    if totals.shelf_run_m is not None or room.shelved_wall_area_m2 is not None:
+        shelf_bits = []
+        if totals.shelf_run_m is not None:
+            shelf_bits.append(f"shelf run {totals.shelf_run_m:.2f} metres")
+        if room.shelved_wall_area_m2 is not None:
+            shelf_bits.append(
+                f"shelved wall area {room.shelved_wall_area_m2:.2f} square metres"
+            )
+        parts.append("Shelving: " + ", ".join(shelf_bits) + ".")
+    else:
+        parts.append("Shelf run and shelved wall area are currently unmeasured.")
+    parts.append(f"Review queue items: {len(packet.review_queue)}.")
+    return " ".join(parts)

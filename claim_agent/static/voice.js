@@ -124,3 +124,29 @@ export class SweepVoice {
     this.status(message);
   }
 }
+
+export function speakSummary(base, onStatus) {
+  const url = new URL(base + "/summary-voice", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  let context = null;
+  let playback = null;
+  const socket = new WebSocket(url);
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = async ({ data }) => {
+    if (data instanceof ArrayBuffer) {
+      if (!context) {
+        context = new AudioContext({ sampleRate: 24000 });
+        await context.resume().catch(() => {});
+        playback = new Playback(context);
+      }
+      playback.play(data);
+      return;
+    }
+    const event = JSON.parse(data);
+    if (event.type === "error" && event.message) onStatus?.(event.message);
+    if (event.type === "unavailable" || event.type === "error" || event.type === "done") {
+      socket.close();
+    }
+  };
+  socket.onerror = () => socket.close();
+}

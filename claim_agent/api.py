@@ -44,12 +44,12 @@ from .models import (
     WallSlot,
 )
 from .ocr import identify_spines
-from .packet import report_html
+from .packet import final_summary, report_html
 from .pricing import price_sweep
 from .reconciliation import live_excluded_boxes, reconcile_sweep
 from .shelving import measure_shelving
 from .storage import Storage
-from .voice import voice_connection
+from .voice import summary_voice_connection, voice_connection
 
 MAX_FRAME_BYTES = 32 * 1024 * 1024
 FORMATS = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png")}
@@ -189,6 +189,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def voice(socket: WebSocket, sweep_id: UUID) -> None:
         await voice_connection(socket, store, sweep_id)
 
+    @app.websocket(base + "/summary-voice")
+    async def summary_voice(socket: WebSocket, sweep_id: UUID) -> None:
+        await summary_voice_connection(socket, store, sweep_id)
+
     @app.post("/api/sweeps")
     def create_sweep(sweep: SweepInput) -> SweepInput:
         return store.create_sweep(sweep)
@@ -257,6 +261,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         for frame in packet.frames:
             store.evidence_bytes(sweep_id, frame)
         return packet
+
+    @app.get(base + "/summary")
+    def get_summary(sweep_id: UUID) -> dict[str, str]:
+        packet = store.packet(sweep_id)
+        for frame in packet.frames:
+            store.evidence_bytes(sweep_id, frame)
+        return {"summary": final_summary(packet)}
 
     @app.get(base + "/export")
     def export(sweep_id: UUID) -> StreamingResponse:

@@ -253,12 +253,12 @@ class RoomGeometryTest(unittest.TestCase):
             packet = json.loads(archive.read("claim_packet.json"))
             self.assertEqual(packet["review_queue"], [])
             self.assertEqual(packet["room"]["wall_area_m2"], 42.12)
+            report = archive.read("report.html").decode()
+            self.assertIn("15.120 m² (162.75 ft²)", report)
+            self.assertIn("42.120 m² (453.38 ft²)", report)
             for measurement, image in [(wall1, image1), (wall2, image2)]:
                 self.assertEqual(archive.read(measurement["frame_ref"]), image)
-                self.assertIn(
-                    f'href="{measurement["frame_ref"]}"',
-                    archive.read("report.html").decode(),
-                )
+                self.assertIn(f'href="{measurement["frame_ref"]}"', report)
 
         self.select_wall(3.6, 2.7, "second")
         self.assert_no_room_areas(

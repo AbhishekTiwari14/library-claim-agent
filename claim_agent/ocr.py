@@ -16,7 +16,7 @@ import numpy as np
 from fastapi import HTTPException
 from PIL import Image, ImageOps
 
-from .models import Book, Identification, Review, SpineReading
+from .models import Book, FrameBookBox, Identification, Review, SpineReading
 from .storage import Storage
 
 Box = tuple[int, int, int, int]
@@ -193,8 +193,70 @@ def supported_fields(
     return values, uncertain_text
 
 
-def read_book(book: Book, data: bytes, deadline: float) -> tuple[Book, Review]:
-    source = book.observations[0]
+def observation_sharpness(data: bytes, bbox: Box) -> float | None:
+    """Return normalized Laplacian variance for a valid crop's inner band, or None."""
+    x1, y1, x2, y2 = bbox
+    with Image.open(BytesIO(data)) as image:
+        w_img, h_img = image.size
+        if not (0 <= x1 < x2 <= w_img and 0 <= y1 < y2 <= h_img):
+            return None
+        crop = image.crop(bbox).convert("L")
+    cw, ch = crop.size
+    oriented = crop.rotate(90, expand=True) if ch > 1.4 * cw else crop
+    ow, oh = oriented.size
+    left, top, right, bottom = (
+        round(ow * 0.08),
+        round(oh * 0.22),
+        round(ow * 0.92),
+        round(oh * 0.90),
+    )
+    if right <= left or bottom <= top:
+        return None
+    arr = np.asarray(oriented.crop((left, top, right, bottom)))
+    scale = 480 / max(arr.shape)
+    if scale < 1:
+        height, width = arr.shape
+        arr = cv2.resize(
+            arr,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return float(cv2.Laplacian(arr, cv2.CV_64F).var())
+
+
+def select_observation(
+    book: Book, evidence: dict[str, bytes]
+) -> tuple[FrameBookBox, bytes]:
+    """Choose the sharpest valid saved observation for spine OCR."""
+    candidates = book.observations or [
+        FrameBookBox(frame_ref=book.frame_ref, bbox_xyxy=(0, 0, 0, 0))
+    ]
+    best: tuple[float, FrameBookBox, bytes] | None = None
+    for obs in candidates:
+        data = evidence.get(obs.frame_ref)
+        if data is None:
+            continue
+        try:
+            score = observation_sharpness(data, obs.bbox_xyxy)
+        except (OSError, ValueError):
+            score = None
+        if score is None:
+            continue
+        if best is None or score > best[0]:
+            best = (score, obs, data)
+    if best is not None:
+        return best[1], best[2]
+    fallback = candidates[0]
+    return fallback, evidence[fallback.frame_ref]
+
+
+def read_book(
+    book: Book, evidence: bytes | dict[str, bytes], deadline: float
+) -> tuple[Book, Review]:
+    if isinstance(evidence, dict):
+        source, data = select_observation(book, evidence)
+    else:
+        source, data = book.observations[0], evidence
     start = perf_counter()
     raw = None
     read_box = source.bbox_xyxy
@@ -268,10 +330,13 @@ def identify_spines(store: Storage, sweep_id: UUID) -> Identification:
         reconciled = store.reconciliation(db, sweep_id)
         if reconciled is None:
             raise HTTPException(409, "Reconcile the sweep before reading spines.")
-        frames = {
-            book.frame_ref: store.find_frame(db, sweep_id, book.frame_ref)
-            for book in reconciled.books
+        refs = {book.frame_ref for book in reconciled.books} | {
+            obs.frame_ref for book in reconciled.books for obs in book.observations
         }
+        frames = {ref: store.find_frame(db, sweep_id, ref) for ref in refs}
+    evidence = {
+        ref: store.evidence_bytes(sweep_id, frame) for ref, frame in frames.items()
+    }
     books: list[Book] = []
     reviews: list[Review] = []
     ids = {book.id for book in reconciled.books}
@@ -279,9 +344,7 @@ def identify_spines(store: Storage, sweep_id: UUID) -> Identification:
         review for review in reconciled.review_queue if review.ref_id not in ids
     )
     for book in reconciled.books:
-        updated, review = read_book(
-            book, store.evidence_bytes(sweep_id, frames[book.frame_ref]), start + 45
-        )
+        updated, review = read_book(book, evidence, start + 45)
         books.append(updated)
         reviews.append(review)
     result = Identification(

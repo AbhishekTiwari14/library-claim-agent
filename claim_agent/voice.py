@@ -15,6 +15,7 @@ from websockets.exceptions import InvalidMessage, InvalidStatus
 from .corrections import CLARIFY, parse_utterance, target_book
 from .live_diagnostics import parser_diagnostic
 from .models import BookExclusion, FrameBookBox
+from .packet import final_summary
 from .reconciliation import live_excluded_boxes
 from .storage import Storage
 
@@ -311,6 +312,70 @@ async def voice_connection(socket: WebSocket, store: Storage, sweep_id: UUID) ->
                 {
                     "type": "error",
                     "message": "Live voice connection failed. Check server credentials, model access and network.",
+                }
+            )
+    finally:
+        with suppress(RuntimeError, OSError, WebSocketDisconnect):
+            await socket.close()
+
+
+async def summary_voice_connection(
+    socket: WebSocket, store: Storage, sweep_id: UUID
+) -> None:
+    scheme = "https" if socket.url.scheme == "wss" else "http"
+    if socket.headers.get("origin") != f"{scheme}://{socket.url.netloc}":
+        await socket.close(code=1008)
+        return
+    await socket.accept()
+    try:
+        packet = store.packet(sweep_id)
+        for frame in packet.frames:
+            store.evidence_bytes(sweep_id, frame)
+        summary = final_summary(packet)
+        key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        if not key:
+            await socket.send_json({"type": "unavailable", "summary": summary})
+            return
+        async with open_session(key) as session:
+            await socket.send_json({"type": "ready", "summary": summary})
+            await session.send_realtime_input(
+                text=f"Application message to speak exactly once: {summary}"
+            )
+            async for message in session.receive():
+                content = message.server_content
+                if content is None:
+                    continue
+                if content.model_turn:
+                    for part in content.model_turn.parts or []:
+                        blob = part.inline_data
+                        if (
+                            blob
+                            and blob.data
+                            and (blob.mime_type or "").startswith("audio/pcm")
+                        ):
+                            await socket.send_bytes(blob.data)
+                if content.turn_complete:
+                    break
+        await socket.send_json({"type": "done"})
+    except WebSocketDisconnect:
+        return
+    except HTTPException as exc:
+        with suppress(RuntimeError, OSError, WebSocketDisconnect):
+            await socket.send_json({"type": "error", "message": exc.detail})
+    except Exception as exc:  # noqa: BLE001 -- redact provider failure details on summary playback
+        cause = exc.__cause__ or exc.__context__
+        status = exc.response.status_code if isinstance(exc, InvalidStatus) else None
+        logging.getLogger(__name__).warning(
+            "Summary voice failed (%s, cause=%s, HTTP status=%s)",
+            type(exc).__name__,
+            type(cause).__name__ if cause else None,
+            status,
+        )
+        with suppress(RuntimeError, OSError, WebSocketDisconnect):
+            await socket.send_json(
+                {
+                    "type": "error",
+                    "message": "Spoken summary unavailable. Written summary shown on screen.",
                 }
             )
     finally:

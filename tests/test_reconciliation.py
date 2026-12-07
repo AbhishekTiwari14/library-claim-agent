@@ -10,11 +10,12 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from test_evidence import SWEEP, Links
 
-from claim_agent.alignment import align, features
+from claim_agent.alignment import Alignment, align, features
 from claim_agent.api import create_app
 from claim_agent.reconciliation import iou
 
@@ -23,7 +24,7 @@ RIGHT = (84, 30, 107, 109)
 EPOCH = datetime(2026, 1, 2, tzinfo=UTC)
 
 
-def synthetic_scene(copies, offsets):
+def synthetic_scene(copies, offsets, unreadable=()):
     rng = Random(12)
     backdrop = Image.new("RGB", (224, 128))
     backdrop.putdata(
@@ -36,7 +37,8 @@ def synthetic_scene(copies, offsets):
     draw.text((8, 7), "SYNTHETIC RECONCILIATION FIXTURE", fill="white")
     for x1, y1, x2, y2 in copies:
         draw.rectangle((x1, y1, x2 - 1, y2 - 1), fill="#28556c")
-        draw.text((x1 + 4, y1 + 8), "A\nT\nL\nA\nS", fill="white")
+        if (x1, y1, x2, y2) not in unreadable:
+            draw.text((x1 + 4, y1 + 8), "A\nT\nL\nA\nS", fill="white")
     frames = []
     for offset in offsets:
         with BytesIO() as stream:
@@ -50,8 +52,11 @@ def pan(box, offset):
     return [x1 - offset, y1, x2 - offset, y2]
 
 
-def run_fixture(client, copies, second_observations):
-    images = synthetic_scene(copies, (0, 18))
+def run_fixture(
+    client, copies, second_observations, *, first_observations=None, unreadable=()
+):
+    images = synthetic_scene(copies, (0, 18), unreadable)
+    first = copies if first_observations is None else first_observations
     detections = {
         image: [
             {
@@ -62,7 +67,7 @@ def run_fixture(client, copies, second_observations):
             for box in boxes
         ]
         for image, offset, boxes in zip(
-            images, (0, 18), (copies, second_observations), strict=True
+            images, (0, 18), (first, second_observations), strict=True
         )
     }
     sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
@@ -107,6 +112,61 @@ def run_fixture(client, copies, second_observations):
 
 
 class ReconciliationTest(unittest.TestCase):
+    def test_spine_features_alone_do_not_corroborate_a_stale_track(self):
+        box = (30, 30, 70, 90)
+        points = np.asarray(
+            [
+                (35, 35),
+                (65, 35),
+                (35, 80),
+                (65, 80),
+                (10, 20),
+                (90, 20),
+                (10, 95),
+                (90, 95),
+            ],
+            dtype=np.float32,
+        )
+        inliers = np.asarray([True] * 4 + [False] * 4)
+        fit = Alignment(np.eye(2, 3), points, points, inliers, np.zeros(len(points)))
+        self.assertTrue(fit.supports_link(box, box))
+        self.assertFalse(fit.supports_context(box, box))
+        fit.inliers[:] = True
+        self.assertTrue(fit.supports_context(box, box))
+
+    def test_near_identical_boxes_count_once_beside_unreadable_book(self):
+        first = (55, 8, 90, 122)
+        duplicate = (56, 8, 91, 122)
+        unreadable = (92, 8, 115, 122)
+        self.assertAlmostEqual(iou(first, duplicate), 0.944, places=3)
+        with TemporaryDirectory() as tmp, TestClient(create_app(Path(tmp))) as client:
+            base, frames, _, result = run_fixture(
+                client,
+                [first, unreadable],
+                [first, unreadable],
+                first_observations=[first, duplicate, unreadable],
+                unreadable=[unreadable],
+            )
+            bundle = client.get(base + "/export").raise_for_status().content
+        review = next(
+            row for row in result["review_queue"] if "likely duplicate" in row["reason"]
+        )
+        self.assertEqual(
+            review["evidence"],
+            {"frame_ref": frames[0]["frame_ref"], "bbox_xyxy": list(duplicate)},
+        )
+        with ZipFile(BytesIO(bundle)) as archive:
+            packet = json.loads(archive.read("claim_packet.json"))
+        self.assertEqual(packet["totals"]["book_count"], 2)
+        books = {
+            tuple(book["observations"][0]["bbox_xyxy"]): book
+            for book in packet["books"]
+        }
+        self.assertEqual(books.keys(), {first, unreadable})
+        self.assertEqual([len(book["observations"]) for book in books.values()], [2, 2])
+        self.assertIsNone(books[unreadable]["title"])
+        self.assertEqual(books[unreadable]["status"], "unidentified")
+
     def test_overlapping_proposal_and_flat_panel_stay_out_of_inventory(self):
         image = Image.new("RGB", (300, 190), "#ddd9cd")
         draw = ImageDraw.Draw(image)

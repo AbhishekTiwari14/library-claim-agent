@@ -1,4 +1,4 @@
-import { SweepVoice } from "./voice.js";
+import { SweepVoice, speakSummary } from "./voice.js";
 
 const byId = id => document.getElementById(id);
 const preview = byId("preview");
@@ -101,7 +101,7 @@ async function saveFrame(session) {
     byId("frames").prepend(item);
     status("upload", "Saved frames: " + byId("frames").children.length);
     session.analysis = (session.analysis || Promise.resolve()).then(() => analyze(session, ack));
-    if (!session.end) scheduleCapture(session, 8000);
+    if (!session.end) scheduleCapture(session, 4000);
   } catch (error) {
     status("upload", "Frame upload unconfirmed. " + error.message + ".");
     byId("retry").hidden = Boolean(session.end);
@@ -138,7 +138,7 @@ async function analyze(session, frame) {
       session.nextRecaptureAt = performance.now() + 12000;
       session.recaptureSource = frame.id;
       status("recapture-status", "That view looks blurred. Hold the camera steady while I take another frame.");
-      scheduleCapture(session, 4000);
+      scheduleCapture(session, 2500);
     }
     session.voice?.sendView({ type: "view", frame_id: frame.id, recapture });
   } catch (error) {
@@ -222,6 +222,8 @@ byId("controls").addEventListener("submit", async event => {
   byId("frames").replaceChildren();
   byId("analysis-result").replaceChildren();
   byId("item-pricing").replaceChildren();
+  byId("final-summary").hidden = true;
+  status("final-summary", "");
   status("analysis-status", "");
   status("recapture-status", "");
   status("correction-status", "");
@@ -329,6 +331,7 @@ byId("end").onclick = async () => {
     byId("end").hidden = true;
     byId("start").hidden = false;
     lockSettings(false);
+    void showFinalSummary(session.base);
     current = null;
   } catch (error) {
     const problem = session.completed ? "Reconciliation incomplete." : "Sweep end unconfirmed.";
@@ -337,4 +340,15 @@ byId("end").onclick = async () => {
     byId("end").disabled = false;
   }
 };
+async function showFinalSummary(base) {
+  try {
+    const { summary } = await request(base + "/summary");
+    status("final-summary", summary);
+    byId("final-summary").hidden = false;
+    speakSummary(base, text => status("voice-status", text));
+  } catch {
+    // Keep the claim packet links usable even if summary rendering is unavailable.
+  }
+}
+
 window.addEventListener("pagehide", () => { if (current) stopMedia(current); });

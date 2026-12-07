@@ -20,6 +20,7 @@ UNIDENTIFIED = "Identity, dimensions and prices are unsupported by the detector.
 class Track:
     book: Book
     box: Box
+    last_seen: "ShelfView"
 
 
 @dataclass
@@ -53,6 +54,28 @@ def project_tracks(
     if aligned is None:
         return None
     return [aligned.project(box) for box in boxes], aligned
+
+
+def corroborate_link(
+    track: Track, anchor: ShelfView, current: ShelfView, box: Box
+) -> bool:
+    if track.last_seen is anchor:
+        return True
+    # A track can be projected through views that did not observe it. Recheck the
+    # last actual evidence, including surrounding features that repeated artwork
+    # or lettering on a different spine cannot supply.
+    source = track.book.observations[-1].bbox_xyxy
+    projection = project_tracks(track.last_seen, current, [source])
+    if projection is None:
+        return False
+    (projected,), alignment = projection
+    return iou(projected, box) >= 0.50 and (
+        alignment is None
+        or (
+            alignment.supports_link(source, box)
+            and alignment.supports_context(source, box)
+        )
+    )
 
 
 def thumbnail(data: bytes) -> np.ndarray:
@@ -243,7 +266,7 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
                     status="unidentified",
                     observations=[box],
                 )
-                new_tracks.append(Track(book, box.bbox_xyxy))
+                new_tracks.append(Track(book, box.bbox_xyxy, view))
             elif (
                 len(matches) == 1
                 and matches[0][1] >= 0.50
@@ -252,9 +275,12 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
                     aligned is None
                     or aligned.supports_link(tracks[matches[0][0]].box, box.bbox_xyxy)
                 )
+                and anchor is not None
+                and corroborate_link(tracks[matches[0][0]], anchor, view, box.bbox_xyxy)
             ):
                 track = tracks[matches[0][0]]
                 track.book.observations.append(box)
+                track.last_seen = view
                 updates[matches[0][0]] = box.bbox_xyxy
             else:
                 reviews.append(

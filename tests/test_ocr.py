@@ -10,12 +10,14 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
-from PIL import Image
-from test_evidence import Links
+from PIL import Image, ImageDraw, ImageFilter
+from test_evidence import SWEEP, Links
 from test_reconciliation import LEFT, RIGHT, run_fixture
 
 from claim_agent.api import create_app
+from claim_agent.models import Book, FrameBookBox, Reconciliation
 from claim_agent.ocr import Word
+from claim_agent.storage import Storage
 
 
 def text_line(value: str, y: int) -> list[Word]:
@@ -111,3 +113,88 @@ class OcrTest(unittest.TestCase):
             ) as archive:
                 packet = json.loads(archive.read("claim_packet.json"))
             self.assertEqual(packet["totals"]["book_count"], 1)
+
+    def test_selects_sharpest_valid_observation_and_preserves_provenance(self):
+        from datetime import UTC, datetime, timedelta
+        from uuid import UUID, uuid4
+
+        epoch = datetime(2026, 1, 2, tzinfo=UTC)
+        sharp = Image.new("RGB", (200, 140), "#28556c")
+        draw = ImageDraw.Draw(sharp)
+        draw.rectangle((40, 20, 160, 120), fill="#f3f3f3")
+        draw.text((55, 55), "Title: Crisp Copy", fill="black")
+        blurred = sharp.filter(ImageFilter.GaussianBlur(4))
+
+        def to_png(img):
+            buf = BytesIO()
+            img.save(buf, "PNG")
+            return buf.getvalue()
+
+        box = (40, 20, 160, 120)
+        invalid_box = (40, 20, 999, 120)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with TestClient(create_app(root)) as client:
+                sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+                base = "/api/sweeps/" + sweep["id"]
+                f1 = (
+                    client.post(
+                        base + "/frames",
+                        data={"captured_at": epoch.isoformat()},
+                        files={"image": ("blur.png", to_png(blurred), "image/png")},
+                    )
+                    .raise_for_status()
+                    .json()
+                )
+                f2 = (
+                    client.post(
+                        base + "/frames",
+                        data={
+                            "captured_at": (epoch + timedelta(seconds=1)).isoformat()
+                        },
+                        files={"image": ("sharp.png", to_png(sharp), "image/png")},
+                    )
+                    .raise_for_status()
+                    .json()
+                )
+                book_id = uuid4()
+                Storage(root).publish_reconciliation(
+                    UUID(sweep["id"]),
+                    Reconciliation(
+                        books=[
+                            Book(
+                                id=book_id,
+                                frame_ref=f1["frame_ref"],
+                                status="unidentified",
+                                observations=[
+                                    FrameBookBox(
+                                        frame_ref=f1["frame_ref"], bbox_xyxy=box
+                                    ),
+                                    FrameBookBox(
+                                        frame_ref=f2["frame_ref"],
+                                        bbox_xyxy=invalid_box,
+                                    ),
+                                    FrameBookBox(
+                                        frame_ref=f2["frame_ref"], bbox_xyxy=box
+                                    ),
+                                ],
+                            )
+                        ],
+                        review_queue=[],
+                    ),
+                )
+                with patch(
+                    "claim_agent.ocr.ocr_lines",
+                    return_value=[text_line("Title: Crisp Copy", 30)],
+                ):
+                    reading = client.post(base + "/identify").raise_for_status().json()
+                (book,) = reading["books"]
+                self.assertEqual(book["frame_ref"], f1["frame_ref"])
+                self.assertEqual(book["spine_reading"]["frame_ref"], f2["frame_ref"])
+                self.assertEqual(book["spine_reading"]["bbox_xyxy"], list(box))
+                self.assertEqual(book["title"], "Crisp Copy")
+                self.assertEqual(book["status"], "identified")
+                review = next(
+                    r for r in reading["review_queue"] if r["ref_id"] == str(book_id)
+                )
+                self.assertEqual(review["evidence"]["frame_ref"], f2["frame_ref"])

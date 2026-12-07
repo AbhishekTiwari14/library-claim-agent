@@ -44,7 +44,7 @@ function showRoom() {
   byId("adjacent-walls").checked = room.geometry_confirmation?.adjacent_walls ?? false;
   byId("room-result").textContent = room.floor_area_m2 == null
     ? room.geometry_review_reason ?? "Calibrate two adjacent walls to estimate room areas."
-    : `Estimated floor area ${room.floor_area_m2.toFixed(3)} m². Gross wall area ${room.wall_area_m2.toFixed(3)} m².`;
+    : `Estimated floor area ${room.floor_area_m2.toFixed(3)} m² (${room.floor_area_ft2.toFixed(2)} ft²). Gross wall area ${room.wall_area_m2.toFixed(3)} m² (${room.wall_area_ft2.toFixed(2)} ft²).`;
 }
 
 function showMeasurement(measurement) {

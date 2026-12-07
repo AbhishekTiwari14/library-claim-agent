@@ -251,6 +251,10 @@ class LiveGuidanceTest(unittest.TestCase):
                 "books in this frame: 4"
             )
             page.get_by_role("button", name="End sweep").click()
+            expect(page.locator("#final-summary")).to_contain_text(
+                "Books: 4 physical, 0 identified, 4 unidentified.", timeout=30000
+            )
+            page.wait_for_function("window.pcmPlayed >= 6")
             with page.expect_download() as downloaded:
                 page.get_by_role("link", name="Download claim packet").click(
                     timeout=30000

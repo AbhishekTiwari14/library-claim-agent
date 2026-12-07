@@ -55,6 +55,12 @@ class Alignment:
         points = self.after[self.inliers & inside(self.after, box)]
         return spread_in_box(points, box)
 
+    def supports_context(self, previous: Box, current: Box) -> bool:
+        points = self.after[
+            self.inliers & ~inside(self.before, previous) & ~inside(self.after, current)
+        ]
+        return len(np.unique(points, axis=0)) >= 4
+
 
 def inside(points: np.ndarray, box: Box) -> np.ndarray:
     return ((points >= box[:2]) & (points <= box[2:])).all(axis=1)
