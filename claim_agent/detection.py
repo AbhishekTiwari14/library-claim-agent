@@ -1,4 +1,4 @@
-"""Frame-local COCO book proposals in original image pixel coordinates."""
+"""Frame-local COCO proposals in original image pixel coordinates."""
 
 import json
 import logging
@@ -72,11 +72,21 @@ def detect_categories(data: bytes, classes: dict[int, str]) -> list[dict]:
 
 
 def detect_books(data: bytes) -> list[dict]:
-    books = detect_categories(data, {73: "book"})
+    return book_proposals(detect_categories(data, {73: "book"}))
+
+
+def book_proposals(books: list[dict]) -> list[dict]:
     for book in books:
         del book["category"]
         book["status"] = "unidentified"
     return books
+
+
+def detect_frame(data: bytes) -> tuple[list[dict], list[dict]]:
+    proposals = detect_categories(data, {**ITEM_CLASSES, 73: "book"})
+    items = [box for box in proposals if box["category"] != "book"]
+    books = book_proposals([box for box in proposals if box["category"] == "book"])
+    return books, items
 
 
 class FrameAnalysis:
@@ -99,29 +109,41 @@ class FrameAnalysis:
                     "SELECT result FROM frame_analysis WHERE frame_id=?",
                     (str(frame_id),),
                 ).fetchone()
-            if cached:
-                return json.loads(cached["result"])
+            prior = json.loads(cached["result"]) if cached else None
+            if prior is not None and "items" in prior:
+                return prior
             data = self.store.evidence_bytes(sweep_id, frame)
             start = perf_counter()
             try:
-                books = detect_books(data)
+                if prior is None:
+                    books, items = detect_frame(data)
+                else:
+                    books, items = prior["books"], detect_categories(data, ITEM_CLASSES)
             except Exception as exc:
                 logging.getLogger(__name__).exception(
                     "Detection failed for frame %s", frame.id
                 )
                 raise HTTPException(
-                    503, "Book detection failed. Evidence remains available."
+                    503, "Frame detection failed. Evidence remains available."
                 ) from exc
             result = {
                 "frame": frame.model_dump(mode="json"),
                 "books": books,
+                "items": items,
                 "provisional": True,
                 "detector": "YOLOv10n COCO",
                 "processing_ms": round((perf_counter() - start) * 1000, 1),
             }
+            if prior is not None:
+                result = {
+                    **prior,
+                    "items": items,
+                    "item_backfill_ms": result["processing_ms"],
+                }
             with self.store.connection(write=True) as db:
                 db.execute(
-                    "INSERT OR IGNORE INTO frame_analysis VALUES (?, ?)",
+                    "INSERT INTO frame_analysis VALUES (?, ?) ON CONFLICT(frame_id) "
+                    "DO UPDATE SET result=excluded.result WHERE json_type(frame_analysis.result, '$.items') IS NULL",
                     (str(frame_id), json.dumps(result)),
                 )
                 persisted = db.execute(

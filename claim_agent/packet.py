@@ -165,7 +165,13 @@ def report_html(packet_json: str) -> str:
     )
     item_rows = "".join(
         f"<tr><td>{item.id}</td><td>{escape(item.category or '')}</td>"
-        f'<td><a href="{escape(item.frame_ref)}">Open item frame</a></td>'
+        f'<td><a href="{escape(item.frame_ref)}">Open item frame</a>'
+        + "".join(
+            f'<br><a href="{escape(observation.frame_ref)}">View {index}</a>'
+            for index, observation in enumerate(item.observations, 1)
+            if observation.frame_ref != item.frame_ref
+        )
+        + "</td>"
         + item_value_cell(item, sweep.currency, sweep.country)
         + "</tr>"
         for item in packet.items

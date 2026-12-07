@@ -194,6 +194,7 @@ class Item(BaseModel):
     print_confirmed: bool | None = None
     valuation_evidence: ItemValuationEvidence | None = None
     valuation_review: str | None = None
+    observations: list[FrameBookBox] = Field(default_factory=list)
 
 
 ART_CATEGORIES = {"artwork", "portrait"}
@@ -204,11 +205,6 @@ class ArtworkObservation(Input):
     bbox_xyxy: tuple[int, int, int, int]
     category: Literal["artwork", "portrait"]
     print_confirmed: StrictBool | None = None
-
-
-class ItemDetection(BaseModel):
-    items: list[Item]
-    processing_ms: float
 
 
 class Totals(BaseModel):
@@ -230,6 +226,12 @@ class Review(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     frame_ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ItemDetection(BaseModel):
+    items: list[Item]
+    processing_ms: float
+    review_queue: list[Review] = Field(default_factory=list)
 
 
 class Reconciliation(BaseModel):

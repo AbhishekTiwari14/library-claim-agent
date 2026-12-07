@@ -62,7 +62,7 @@ The matcher checks overlap using translation or a local visual-feature affine fi
 
 ## Non-book inventory
 
-After End sweep, the existing local COCO detector checks the first saved frame for supported household categories. The packet and HTML report link each item to that original frame. The JSON also contains its original-pixel box and detector confidence. This slice scans one frame per sweep. Non-book cross-frame tracking remains open.
+The local COCO frame analysis records provisional book and non-book boxes in one pass. After End sweep, `POST /api/sweeps/{sweep_id}/detect-items` checks all saved frames in capture order. It uses visual alignment and one-to-one matching to combine repeated views. A same-category item needs distinct spatial evidence, and uncertain matches go to the review queue. Each inventory line keeps the first supporting frame and box plus the original-pixel boxes for its matched views. The HTML report links those frames. Once tracking is saved, retrying the request reuses the item IDs and does not add another price.
 
 For an India/INR sweep, inspect the saved crop of a detected cup. Use **Confirm plain white ceramic mug and check prices** only if the item fits that description. The app uses two comparable new, single-unit listings from IKEA India to compute a category range. API callers can submit the same profile to `POST /api/sweeps/{sweep_id}/items/{item_id}/value` and optionally supply `ikea_article_number` for a verified captured model. Exact pricing requires a matching article listing. The packet stores the product-page price and offer details, and the range excludes delivery. A failed or ambiguous lookup leaves the item unpriced with a review reason and the ZIP stays available.
 

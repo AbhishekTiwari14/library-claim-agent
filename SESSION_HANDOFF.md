@@ -3,6 +3,30 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Non-book tracking across saved frames
+
+The existing YOLOv10n frame analysis now runs once per saved frame for both books and eligible non-book categories. Tracking uses the existing translation and local-feature alignment, then matches by category and projected overlap. It keeps the first evidence-linked ID, stores supporting boxes and frame references, and exports unresolved proposals for review. A disjoint same-category sighting stays in review when a previous item of that category has no verified current match. Replays reuse saved tracks. A cached analysis from before this change gains item proposals while preserving its original book results. An existing first-frame valuation is kept when the same stable item is recovered.
+
+| Run | Found / missed / duplicated / held | End sweep to ZIP |
+|---|---|---:|
+| Staged browser, mocked detections and retailer | 3 / 0 / 0 / 1. The repeated mug had two evidence boxes. The second mug and later bottle each had one. The third frame's unaligned cup proposal went to review. | 722.63 ms focused, 726.96 ms in full suite |
+| Real browser, five privacy-safe crops from Android pilot frames 4–8 | 1 / 3 / 0 / 0. The detector found the remote in frame 5. The desk, chair and headset had no exported detections. Headsets are outside the model allowlist. | 1,431.52 ms |
+
+The staged ZIP kept stable IDs after restart and counted the one accepted mock mug range of INR 129.25–399.15 once, even though the line had two observations. The real detector produced one non-book proposal across the five views. The remote control's price stayed null because its compatibility was unverified. Real tracking took 24.73 ms with per-frame analysis already saved, and the shared frame detector took 2,071.00 ms summed during capture. The real ZIP images matched the uploaded crop bytes. The End-to-ZIP timings exclude capture and subsequent user confirmation of mug pricing. [Real replay ZIP](data/non-book-tracking/real-desk.zip) · [Real replay per-frame results](data/non-book-tracking/real-results.json)
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_item_tracking.py -v
+.venv\Scripts\python.exe data\non-book-tracking\verify_real_browser.py
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All 45 tests passed in 86.879 seconds. Ruff lint and formatting, mypy, JavaScript syntax and staged whitespace checks passed. The real replay verified later-frame inclusion. Only one view yielded an item detection, so real repeated-view deduplication and whole-room coverage remain unverified.
+
 ## India/INR non-book valuation
 
 Desktop Chrome completed End sweep on an isolated public-photo fixture. YOLOv10n detected a cup and a table. The operator confirmed the visible cup as a plain white ceramic mug, and the app retrieved two new single-unit listings from IKEA India at about 06:46 IST on 7 December 2026. Both were comparable everyday white porcelain drinking mugs. IKEA 365+ (24 cl) was **INR 129.00** and OFANTLIGT (31 cl) was **INR 399.00**. The range covers the listed mug prices before delivery. The pages reported in-stock status in the India product markup. Local postcode stock and delivery were not checked. The browser valuation request took 4,454.09 ms, with zero provider cost. [IKEA 365+](https://www.ikea.com/in/en/p/ikea-365-mug-white-00282943/) · [OFANTLIGT](https://www.ikea.com/in/en/p/ofantligt-mug-white-20319021/)

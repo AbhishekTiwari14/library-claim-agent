@@ -62,6 +62,7 @@ The Android handset check passed. The user heard the greeting, interrupted it mi
 - [ ] Save frames and metadata.
 - [ ] Detect books, including horizontal stacks.
 - [x] Verify first-frame detection and export of a supported non-book category on a desk fixture.
+- [x] Verify non-book tracking across staged overlapping frames, late arrivals, separate items of one category, and review for unaligned views.
 - [ ] Evaluate non-book detection and counting across the room sweep.
 - [x] Reconcile conservatively across translated overlapping frames and queue ambiguous links for review (verified with explicit fixtures and a portable export).
 - [x] Recover evidence-linked books across a tested viewpoint and scale change (Android replay counted two of five, with eight observations in review).

@@ -69,7 +69,7 @@ class ItemPricingTest(unittest.TestCase):
         boxes = [
             {"category": category, "bbox_xyxy": [20, 30, 200, 190], "confidence": 0.80}
         ]
-        with patch("claim_agent.items.detect_categories", return_value=boxes):
+        with patch("claim_agent.detection.detect_frame", return_value=([], boxes)):
             return (
                 self.client.post(self.base + "/detect-items")
                 .raise_for_status()

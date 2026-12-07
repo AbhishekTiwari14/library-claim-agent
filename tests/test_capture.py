@@ -82,7 +82,9 @@ class CaptureApiTest(unittest.TestCase):
                 "confidence": 0.8,
             }
         ]
-        with patch("claim_agent.detection.detect_books", return_value=boxes) as detect:
+        with patch(
+            "claim_agent.detection.detect_frame", return_value=(boxes, [])
+        ) as detect:
             result = self.client.post(url).raise_for_status().json()
             with TestClient(create_app(self.root)) as restarted:
                 self.assertEqual(restarted.post(url).json(), result)
@@ -96,7 +98,7 @@ class CaptureApiTest(unittest.TestCase):
         url, frame = self.analysis_url()
         with (
             patch(
-                "claim_agent.detection.detect_books",
+                "claim_agent.detection.detect_frame",
                 side_effect=RuntimeError("fixture failure"),
             ),
             self.assertLogs("claim_agent.detection", level="ERROR"),
@@ -105,7 +107,7 @@ class CaptureApiTest(unittest.TestCase):
         self.assertEqual(
             self.client.get(self.base + "/" + frame["frame_ref"]).status_code, 200
         )
-        with patch("claim_agent.detection.detect_books", return_value=[]):
+        with patch("claim_agent.detection.detect_frame", return_value=([], [])):
             self.assertEqual(
                 self.client.post(url).raise_for_status().json()["books"], []
             )

@@ -69,7 +69,8 @@ def run_fixture(client, copies, second_observations):
     base = "/api/sweeps/" + sweep["id"]
     frames = []
     with patch(
-        "claim_agent.detection.detect_books", side_effect=detections.__getitem__
+        "claim_agent.detection.detect_frame",
+        side_effect=lambda image: (detections[image], []),
     ) as detect:
         for i, image in enumerate(images):
             frame = (

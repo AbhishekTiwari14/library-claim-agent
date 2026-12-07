@@ -18,6 +18,7 @@ from .models import (
     FrameBookBox,
     Identification,
     Item,
+    ItemDetection,
     Packet,
     Reconciliation,
     Review,
@@ -75,6 +76,9 @@ class Storage:
                     id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL, frame_ref TEXT NOT NULL,
                     result TEXT NOT NULL,
                     FOREIGN KEY(sweep_id, frame_ref) REFERENCES frames(sweep_id, frame_ref)
+                );
+                CREATE TABLE IF NOT EXISTS item_tracking (
+                    sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id), reviews TEXT NOT NULL
                 );
             """)
 
@@ -315,7 +319,7 @@ class Storage:
                 (str(sweep_id), str(book_id), result.model_dump_json()),
             )
 
-    def item_detection_frame(self, sweep_id: UUID) -> Frame | None:
+    def item_detection_frames(self, sweep_id: UUID) -> list[Frame]:
         key = (str(sweep_id),)
         with self.connection() as db:
             self.sweep_row(db, sweep_id)
@@ -325,11 +329,81 @@ class Storage:
                 raise HTTPException(
                     409, "End the sweep before detecting non-book items."
                 )
-            row = db.execute(
-                "SELECT * FROM frames WHERE sweep_id = ? ORDER BY captured_at, id LIMIT 1",
+            rows = db.execute(
+                "SELECT * FROM frames WHERE sweep_id = ? ORDER BY captured_at, id",
                 key,
-            ).fetchone()
-        return Frame(**dict(row)) if row else None
+            ).fetchall()
+        return [Frame(**dict(row)) for row in rows]
+
+    @staticmethod
+    def items(db: sqlite3.Connection, sweep_id: UUID) -> list[Item]:
+        return [
+            Item.model_validate_json(row["result"])
+            for row in db.execute(
+                "SELECT result FROM items WHERE sweep_id = ? ORDER BY rowid",
+                (str(sweep_id),),
+            )
+        ]
+
+    @staticmethod
+    def tracking_reviews(db: sqlite3.Connection, sweep_id: UUID) -> list[Review] | None:
+        row = db.execute(
+            "SELECT reviews FROM item_tracking WHERE sweep_id=?", (str(sweep_id),)
+        ).fetchone()
+        return (
+            [Review.model_validate(review) for review in json.loads(row["reviews"])]
+            if row
+            else None
+        )
+
+    def item_tracking(self, sweep_id: UUID) -> ItemDetection | None:
+        with self.connection() as db:
+            reviews = self.tracking_reviews(db, sweep_id)
+            if reviews is not None:
+                return ItemDetection(
+                    items=[
+                        item
+                        for item in self.items(db, sweep_id)
+                        if item.category_source == "YOLOv10n COCO"
+                    ],
+                    review_queue=reviews,
+                    processing_ms=0,
+                )
+        return None
+
+    @staticmethod
+    def upsert_item(db: sqlite3.Connection, sweep_id: UUID, item: Item) -> None:
+        db.execute(
+            "INSERT INTO items VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET result=excluded.result",
+            (str(item.id), str(sweep_id), item.frame_ref, item.model_dump_json()),
+        )
+
+    def publish_item_tracking(
+        self, sweep_id: UUID, result: ItemDetection
+    ) -> ItemDetection:
+        with self.connection(write=True) as db:
+            if self.tracking_reviews(db, sweep_id) is None:
+                existing = {item.id: item for item in self.items(db, sweep_id)}
+                for item in result.items:
+                    prior = existing.get(item.id)
+                    if prior is not None:
+                        item = prior.model_copy(
+                            update={"observations": item.observations}
+                        )
+                    self.upsert_item(db, sweep_id, item)
+                db.execute(
+                    "INSERT INTO item_tracking VALUES (?, ?)",
+                    (
+                        str(sweep_id),
+                        json.dumps(
+                            [row.model_dump(mode="json") for row in result.review_queue]
+                        ),
+                    ),
+                )
+        saved = self.item_tracking(sweep_id)
+        assert saved is not None
+        saved.processing_ms = result.processing_ms
+        return saved
 
     def save_items(self, sweep_id: UUID, items: list[Item]) -> list[Item]:
         saved = []
@@ -343,16 +417,7 @@ class Storage:
                     if prior:
                         saved.append(Item.model_validate_json(prior["result"]))
                         continue
-                db.execute(
-                    "INSERT INTO items VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET result=excluded.result",
-                    (
-                        str(item.id),
-                        str(sweep_id),
-                        item.frame_ref,
-                        item.model_dump_json(),
-                    ),
-                )
+                self.upsert_item(db, sweep_id, item)
                 saved.append(item)
         return saved
 
@@ -402,12 +467,8 @@ class Storage:
                     key,
                 )
             }
-            items = [
-                Item.model_validate_json(row["result"])
-                for row in db.execute(
-                    "SELECT result FROM items WHERE sweep_id = ? ORDER BY rowid", key
-                )
-            ]
+            items = self.items(db, sweep_id)
+            item_reviews = self.tracking_reviews(db, sweep_id) or []
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows
@@ -417,6 +478,7 @@ class Storage:
         ]
         if reconciled is not None:
             books, reviews = reconciled.books, reconciled.review_queue
+        reviews.extend(item_reviews)
         for book in books:
             measurement = measurements.get(str(book.id))
             if measurement is not None:

@@ -36,7 +36,7 @@ class ShelfView:
 
 
 def project_tracks(
-    previous: ShelfView, current: ShelfView, tracks: list[Track]
+    previous: ShelfView, current: ShelfView, boxes: list[Box]
 ) -> tuple[list[Box], Alignment | None] | None:
     frame = current.frame
     same_dimensions = (previous.frame.width_px, previous.frame.height_px) == (
@@ -47,14 +47,11 @@ def project_tracks(
     if shift is not None:
         dx = round(shift[0] * frame.width_px / current.gray.shape[1])
         dy = round(shift[1] * frame.height_px / current.gray.shape[0])
-        return [
-            (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
-            for x1, y1, x2, y2 in (track.box for track in tracks)
-        ], None
+        return [(x1 + dx, y1 + dy, x2 + dx, y2 + dy) for x1, y1, x2, y2 in boxes], None
     aligned = align(previous.visual_features(), current.visual_features())
     if aligned is None:
         return None
-    return [aligned.project(track.box) for track in tracks], aligned
+    return [aligned.project(box) for box in boxes], aligned
 
 
 def thumbnail(data: bytes) -> np.ndarray:
@@ -125,7 +122,7 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
         projected: list[Box] = []
         aligned = None
         if anchor is not None:
-            projection = project_tracks(anchor, view, tracks)
+            projection = project_tracks(anchor, view, [track.box for track in tracks])
             if projection is None:
                 reviews.extend(
                     review(

@@ -40,15 +40,23 @@ def fixture_image(fmt: str = "PNG") -> bytes:
 
 
 @contextmanager
-def live_server(root: Path, port: int = 0) -> Iterator[httpx2.Client]:
+def live_server(
+    root: Path,
+    port: int = 0,
+    *,
+    factory: str = "claim_agent.api:create_app",
+    app_dir: str = ".",
+) -> Iterator[httpx2.Client]:
     with (root / "server.log").open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "uvicorn",
-                "claim_agent.api:create_app",
+                factory,
                 "--factory",
+                "--app-dir",
+                app_dir,
                 "--host",
                 "127.0.0.1",
                 "--port",

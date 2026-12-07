@@ -71,7 +71,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post(base + "/detect-items")
     def detect_items(sweep_id: UUID) -> ItemDetection:
-        return detect_sweep_items(store, sweep_id)
+        return detect_sweep_items(store, analysis, sweep_id)
 
     @app.post(base + "/price-items")
     def price_items(sweep_id: UUID) -> ItemDetection:

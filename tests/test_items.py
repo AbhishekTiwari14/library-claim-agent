@@ -53,7 +53,7 @@ class ItemTest(unittest.TestCase):
                 "confidence": 0.76,
             }
         ]
-        with patch("claim_agent.items.detect_categories", return_value=detection):
+        with patch("claim_agent.detection.detect_frame", return_value=([], detection)):
             first = self.client.post(endpoint).raise_for_status().json()
             second = self.client.post(endpoint).raise_for_status().json()
         self.assertEqual(first["items"], second["items"])
@@ -169,8 +169,8 @@ class ItemTest(unittest.TestCase):
         )
         self.end()
         with (
-            patch("claim_agent.items.detect_categories", side_effect=RuntimeError),
-            self.assertLogs("claim_agent.items", level="ERROR"),
+            patch("claim_agent.detection.detect_frame", side_effect=RuntimeError),
+            self.assertLogs("claim_agent.detection", level="ERROR"),
         ):
             self.assertEqual(
                 self.client.post(self.base + "/detect-items").status_code, 503
