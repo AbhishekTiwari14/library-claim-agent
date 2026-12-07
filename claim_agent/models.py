@@ -122,6 +122,42 @@ class RoomGeometryConfirmation(Input):
     adjacent_walls: StrictBool
 
 
+WallSlot = Literal["first", "second"]
+
+
+class ShelfSpan(Input):
+    id: UUID
+    endpoints_px: tuple[PixelPoint, PixelPoint]
+
+
+class ShelvingSelection(Input):
+    frame_id: UUID
+    same_plane_confirmed: StrictBool = False
+    shelves: list[ShelfSpan] = Field(default_factory=list, max_length=250)
+    footprints: list[tuple[PixelPoint, PixelPoint]] = Field(
+        default_factory=list, max_length=100
+    )
+
+
+class MeasuredShelf(ShelfSpan):
+    length_m: float | None = None
+    duplicate_of: UUID | None = None
+
+
+class ShelvingMeasurement(ShelvingSelection):
+    slot: WallSlot
+    frame_ref: str
+    reference: CalibrationReference | None = None
+    wall_corners_px: list[PixelPoint] = Field(default_factory=list)
+    method: Literal["wall_plane_homography"] = "wall_plane_homography"
+    confidence: Literal["low"] | None = None
+    measured_shelves: list[MeasuredShelf] = Field(default_factory=list)
+    shelf_run_m: float | None = None
+    covered_area_m2: float | None = None
+    shelf_review_reason: str | None = None
+    coverage_review_reason: str | None = None
+
+
 class Room(BaseModel):
     length_m: float | None = None
     width_m: float | None = None
@@ -142,6 +178,9 @@ class Room(BaseModel):
     )
     adjacent_wall_measurement: WallMeasurement | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    shelving_measurements: list[ShelvingMeasurement] = Field(
+        default_factory=list, exclude_if=lambda value: not value
     )
     geometry_confirmation: RoomGeometryConfirmation | None = Field(
         default=None, exclude_if=lambda value: value is None

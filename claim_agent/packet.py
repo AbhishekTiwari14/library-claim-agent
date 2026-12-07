@@ -231,6 +231,29 @@ def report_html(packet_json: str) -> str:
         if item_rows
         else ""
     )
+    shelving_rows = "".join(
+        f"<p>Wall {1 if measurement.slot == 'first' else 2}. "
+        f'<a href="{escape(measurement.frame_ref)}">Open shelving measurement frame</a>. '
+        + (
+            f"{measurement.shelf_run_m:.3f} m of shelf run. "
+            if measurement.shelf_run_m is not None
+            else ""
+        )
+        + (
+            f"{measurement.covered_area_m2:.3f} m² of shelved wall area."
+            if measurement.covered_area_m2 is not None
+            else ""
+        )
+        + "</p>"
+        for measurement in packet.room.shelving_measurements
+    )
+    run_display = (
+        f"{totals.shelf_run_m:.3f} m"
+        if totals.shelf_run_m is not None
+        else "Unavailable"
+    )
+    area = packet.room.shelved_wall_area_m2
+    area_display = f"{area:.3f} m²" if area is not None else "Unavailable"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Library claim packet</title></head>
 <body><h1>Library claim packet</h1>
@@ -247,7 +270,7 @@ Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <tbody>{rows}</tbody></table>
 {item_table}
 <h2>Room geometry</h2>{room_geometry_html(packet.room)}
+<h2>Shelving</h2><p>Shelf run: {run_display}. Shelved wall area: {area_display}.</p>{shelving_rows}
 <h2>Review queue</h2><ul>{reviews}</ul>
-<p>Shelf run is unavailable in this export.</p>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>
 """

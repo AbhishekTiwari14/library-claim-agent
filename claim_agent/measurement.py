@@ -48,6 +48,29 @@ def usable_quad(corners: list[PixelPoint], frame: Frame, min_edge_px: int) -> bo
     )
 
 
+def rectify_points(
+    reference: CalibrationReference, points: list[PixelPoint]
+) -> np.ndarray | None:
+    unit_corners = np.array([(0, 0), (1, 0), (1, 1), (0, 1)], dtype=np.float32)
+    transform = cv2.getPerspectiveTransform(
+        np.array(reference.corners_px, dtype=np.float32), unit_corners
+    )
+    all_points = np.array(reference.corners_px + points, dtype=np.float64)
+    denominators = all_points @ transform[2, :2] + transform[2, 2]
+    with np.errstate(over="ignore", invalid="ignore"):
+        projected = cv2.perspectiveTransform(all_points[None, 4:], transform)[0] * [
+            reference.width_cm,
+            reference.height_cm,
+        ]
+    if (
+        not np.all(np.isfinite(projected))
+        or np.any(np.abs(denominators) < 1e-6)
+        or not (np.all(denominators > 0) or np.all(denominators < 0))
+    ):
+        return None
+    return projected
+
+
 def rectify_rectangle(
     frame: Frame,
     data: bytes,
@@ -88,22 +111,8 @@ def rectify_rectangle(
         if image.getexif().get(274, 1) != 1:
             return "Use a saved frame without an EXIF orientation transform."
 
-    unit_corners = np.array([(0, 0), (1, 0), (1, 1), (0, 1)], dtype=np.float32)
-    transform = cv2.getPerspectiveTransform(
-        np.array(reference.corners_px, dtype=np.float32), unit_corners
-    )
-    all_points = np.array(reference.corners_px + corners, dtype=np.float64)
-    denominators = all_points @ transform[2, :2] + transform[2, 2]
-    with np.errstate(over="ignore", invalid="ignore"):
-        rectangle = cv2.perspectiveTransform(all_points[None, 4:], transform)[0] * [
-            reference.width_cm,
-            reference.height_cm,
-        ]
-    if (
-        not np.all(np.isfinite(rectangle))
-        or np.any(np.abs(denominators) < 1e-6)
-        or not (np.all(denominators > 0) or np.all(denominators < 0))
-    ):
+    rectangle = rectify_points(reference, corners)
+    if rectangle is None:
         return f"The reference cannot reliably rectify the selected {target}."
 
     with np.errstate(over="ignore", invalid="ignore"):

@@ -86,6 +86,12 @@ Save both walls, then confirm that the room is rectangular and that the walls me
 
 For a physical accuracy check, record independent tape measurements in the evaluation sheet and use only the reference rectangle sizes in the app.
 
+## Measure shelving on a calibrated wall
+
+After **End sweep**, choose **Measure shelving**. Select a wall and the same saved frame used for its calibration. Mark two endpoints along the back edge of each shelf level at the wall, then mark opposite corners of each rectangular shelving footprint on the wall. Confirm the marks lie on the calibrated plane. A freestanding or protruding front edge requires its own calibration before it can provide a physical length.
+
+Shelf run is the sum of measured horizontal shelf lengths across levels, with each physical shelf counted once. Retries replace the selected wall's marks. Endpoint pairs that agree within 2 cm on the same level and at both span ends count once. Ambiguous overlaps on one level go to review. Shelved wall area is the union of the marked footprints in each rectified wall plane. The export combines measured walls after adjacency is confirmed and leaves unsupported totals null with an evidence-linked review reason. The totals cover the annotated walls.
+
 ## Reading the packet
 
 Spine OCR uses local Tesseract with its English language data. Install the Windows build and start Uvicorn with `tesseract.exe` on PATH or set `$env:TESSERACT_CMD` to its full path. Run `tesseract --list-langs` to check that `eng` is available. An unavailable engine, unreadable crop or timeout places the line in review and the packet can still be downloaded. [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki) · [English language files](https://github.com/tesseract-ocr/tessdata_fast)

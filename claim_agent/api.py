@@ -33,17 +33,21 @@ from .models import (
     Reconciliation,
     Room,
     RoomGeometryConfirmation,
+    ShelvingMeasurement,
+    ShelvingSelection,
     SpineMeasurement,
     SpineMeasurementInput,
     SweepInput,
     Valuation,
     WallMeasurement,
     WallMeasurementInput,
+    WallSlot,
 )
 from .ocr import identify_spines
 from .packet import report_html
 from .pricing import price_sweep
 from .reconciliation import reconcile_sweep
+from .shelving import measure_shelving
 from .storage import Storage
 from .voice import voice_connection
 
@@ -124,6 +128,30 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def confirm_room(sweep_id: UUID, confirmation: RoomGeometryConfirmation) -> Room:
         store.save_room_confirmation(sweep_id, confirmation)
         return store.packet(sweep_id).room
+
+    @app.get(base + "/shelving", include_in_schema=False)
+    def shelving_screen(sweep_id: UUID) -> FileResponse:
+        return FileResponse(assets / "shelving.html")
+
+    @app.post(base + "/shelving")
+    def save_shelving(
+        sweep_id: UUID, selection: ShelvingSelection, slot: WallSlot = "first"
+    ) -> ShelvingMeasurement:
+        packet = store.packet(sweep_id)
+        frame = next(
+            (frame for frame in packet.frames if frame.id == selection.frame_id), None
+        )
+        if frame is None:
+            raise HTTPException(404, "Frame not found in this sweep.")
+        store.evidence_bytes(sweep_id, frame)
+        wall = (
+            packet.room.wall_measurement
+            if slot == "first"
+            else packet.room.adjacent_wall_measurement
+        )
+        result = measure_shelving(frame, slot, selection, wall)
+        store.save_shelving(sweep_id, result)
+        return result
 
     @app.post(base + "/books/{book_id}/spine-measurement")
     def save_measurement(

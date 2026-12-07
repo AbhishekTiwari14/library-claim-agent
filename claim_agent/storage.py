@@ -24,6 +24,7 @@ from .models import (
     Reconciliation,
     Review,
     RoomGeometryConfirmation,
+    ShelvingMeasurement,
     SpineMeasurement,
     Sweep,
     SweepInput,
@@ -32,6 +33,7 @@ from .models import (
 )
 from .packet import calculate_totals, item_bounds
 from .room_geometry import estimate_room
+from .shelving import current_shelving, shelving_totals
 
 
 class Storage:
@@ -81,6 +83,10 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS room_geometry (
                     sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id),
                     first_wall TEXT, second_wall TEXT, confirmation TEXT
+                );
+                CREATE TABLE IF NOT EXISTS shelving_measurements (
+                    sweep_id TEXT NOT NULL REFERENCES sweeps(id), slot TEXT NOT NULL, result TEXT NOT NULL,
+                    PRIMARY KEY (sweep_id, slot)
                 );
                 INSERT OR IGNORE INTO room_geometry (sweep_id, first_wall)
                     SELECT sweep_id, result FROM wall_measurements;
@@ -381,6 +387,14 @@ class Storage:
                 (str(sweep_id), confirmation.model_dump_json()),
             )
 
+    def save_shelving(self, sweep_id: UUID, result: ShelvingMeasurement) -> None:
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO shelving_measurements VALUES (?, ?, ?) "
+                "ON CONFLICT(sweep_id, slot) DO UPDATE SET result=excluded.result",
+                (str(sweep_id), result.slot, result.model_dump_json()),
+            )
+
     @staticmethod
     def items(db: sqlite3.Connection, sweep_id: UUID) -> list[Item]:
         return [
@@ -518,6 +532,13 @@ class Storage:
             geometry = db.execute(
                 "SELECT * FROM room_geometry WHERE sweep_id=?", key
             ).fetchone()
+            shelving = [
+                ShelvingMeasurement.model_validate_json(row["result"])
+                for row in db.execute(
+                    "SELECT result FROM shelving_measurements WHERE sweep_id=? ORDER BY slot",
+                    key,
+                )
+            ]
         walls = [
             WallMeasurement.model_validate_json(geometry[column])
             if geometry and geometry[column]
@@ -531,6 +552,18 @@ class Storage:
             if geometry and geometry["confirmation"]
             else None,
         )
+        room.shelving_measurements = [
+            current_shelving(result, walls[0 if result.slot == "first" else 1])
+            for result in shelving
+        ]
+        shelf_run, room.shelved_wall_area_m2, shelving_issue = shelving_totals(
+            room.shelving_measurements,
+            walls[0],
+            walls[1],
+            bool(
+                room.geometry_confirmation and room.geometry_confirmation.adjacent_walls
+            ),
+        )
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
             for row in rows
@@ -541,6 +574,27 @@ class Storage:
         if reconciled is not None:
             books, reviews = reconciled.books, reconciled.review_queue
         reviews.extend(item_reviews)
+        for result in room.shelving_measurements:
+            wall_number = 1 if result.slot == "first" else 2
+            for reason in dict.fromkeys(
+                (result.shelf_review_reason, result.coverage_review_reason)
+            ):
+                if reason:
+                    reviews.append(
+                        Review(
+                            ref_id=sweep_id,
+                            reason=f"Shelving on wall {wall_number}. {reason}",
+                            frame_ref=result.frame_ref,
+                        )
+                    )
+        if shelving_issue:
+            reviews.append(
+                Review(
+                    ref_id=sweep_id,
+                    reason=shelving_issue,
+                    frame_ref=room.shelving_measurements[0].frame_ref,
+                )
+            )
         if room.geometry_review_reason:
             evidence = (
                 next((wall for wall in walls if wall and wall.review_reason), None)
@@ -586,6 +640,10 @@ class Storage:
             reviews.append(
                 Review(ref_id=item.id, reason=reason, frame_ref=item.frame_ref)
             )
+        totals = calculate_totals(
+            books, items, currency=sweep["currency"], market=sweep["country"]
+        )
+        totals.shelf_run_m = shelf_run
         return Packet(
             sweep=Sweep(
                 **dict(sweep),
@@ -597,7 +655,5 @@ class Storage:
             books=books,
             items=items,
             review_queue=reviews,
-            totals=calculate_totals(
-                books, items, currency=sweep["currency"], market=sweep["country"]
-            ),
+            totals=totals,
         )

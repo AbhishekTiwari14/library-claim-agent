@@ -15,6 +15,7 @@ import httpx2
 from playwright.sync_api import Browser, Route, expect, sync_playwright
 from test_evidence import live_server
 from test_measurement import HEIGHT, WIDTH, measurement_fixture
+from test_shelving import shelving_fixture
 from test_wall_measurement import WALL_HEIGHT_PX, WALL_WIDTH_PX, angled_wall_fixture
 
 
@@ -241,6 +242,118 @@ class BrowserCaptureTest(unittest.TestCase):
             print(
                 f"Synthetic room browser estimate {room['length_m']} x {room['width_m']} x {room['height_m']} m. Floor {room['floor_area_m2']} m2. Gross walls {room['wall_area_m2']} m2.",
                 flush=True,
+            )
+
+    def test_end_sweep_shelving_coverage_and_missing_scale_zip(self):
+        image, reference, boundary, shelves, footprints = shelving_fixture()
+        page = self.page
+        page.set_viewport_size({"width": 900, "height": 920})
+        page.evaluate(
+            """(data) => {
+          navigator.mediaDevices.getUserMedia = async ({ video }) => {
+            if (!video) return new AudioContext().createMediaStreamDestination().stream;
+            const image = new Image();
+            image.src = 'data:image/png;base64,' + data;
+            await image.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width = image.width; canvas.height = image.height;
+            const context = canvas.getContext('2d');
+            setInterval(() => context.drawImage(image, 0, 0), 100);
+            return canvas.captureStream(10);
+          };
+        }""",
+            b64encode(image).decode(),
+        )
+        page.get_by_role("button", name="Start sweep").click()
+        evidence = page.locator("#frames a").first
+        expect(evidence).to_be_visible()
+        href = evidence.get_attribute("href")
+        assert href is not None
+        base = href.split("/frames/")[0]
+        original = self.api.get(href).raise_for_status().content
+        page.get_by_role("button", name="End sweep").click()
+        link = page.get_by_role("link", name="Measure shelving")
+        expect(link).to_be_visible(timeout=25000)
+        (frame,) = self.api.get(base + "/packet").raise_for_status().json()["frames"]
+        self.api.post(
+            base + "/wall-measurement",
+            json={
+                "frame_id": frame["id"],
+                "wall_corners_px": boundary,
+                "reference": {
+                    "width_cm": 110,
+                    "height_cm": 80,
+                    "corners_px": reference,
+                    "same_plane_confirmed": True,
+                },
+            },
+        ).raise_for_status()
+        link.click()
+        canvas = page.locator("#corners")
+        expect(canvas).to_be_visible()
+
+        def mark(pairs):
+            bounds = canvas.bounding_box()
+            assert bounds is not None
+            for start, end in pairs:
+                for x, y in (start, end):
+                    canvas.click(
+                        position={
+                            "x": x * bounds["width"] / WALL_WIDTH_PX,
+                            "y": y * bounds["height"] / WALL_HEIGHT_PX,
+                        }
+                    )
+
+        page.get_by_role("checkbox").check()
+        mark([*shelves, shelves[0][::-1]])
+        page.get_by_role("combobox", name="Mark").select_option("footprint")
+        mark(footprints)
+        page.get_by_role("button", name="Save shelving").click()
+        expect(page.get_by_role("status")).to_contain_text("m² of shelved wall area")
+        with page.expect_download() as event:
+            page.get_by_role("link", name="Download claim packet").click()
+        with ZipFile(event.value.path()) as archive:
+            packet = json.loads(archive.read("claim_packet.json"))
+            (measurement,) = packet["room"]["shelving_measurements"]
+            self.assertAlmostEqual(packet["totals"]["shelf_run_m"], 3.5, delta=0.09)
+            self.assertAlmostEqual(
+                packet["room"]["shelved_wall_area_m2"], 5, delta=0.20
+            )
+            self.assertEqual(
+                measurement["measured_shelves"][-1]["duplicate_of"],
+                measurement["shelves"][0]["id"],
+            )
+            self.assertEqual(archive.read(measurement["frame_ref"]), original)
+            self.assertIn(
+                "Open shelving measurement frame", archive.read("report.html").decode()
+            )
+            print(
+                f"Synthetic browser shelf run {measurement['shelf_run_m']} m. Footprint union {measurement['covered_area_m2']} m2.",
+                flush=True,
+            )
+
+        page.get_by_role("combobox", name="Wall", exact=True).select_option("second")
+        expect(page.locator("#calibration")).to_contain_text(
+            "no usable wall calibration"
+        )
+        expect(canvas).to_be_visible()
+        page.get_by_role("checkbox").check()
+        mark(footprints[:1])
+        page.get_by_role("button", name="Save shelving").click()
+        expect(page.get_by_role("status")).to_contain_text(
+            "A usable wall calibration is required"
+        )
+        with page.expect_download() as event:
+            page.get_by_role("link", name="Download claim packet").click()
+        with ZipFile(event.value.path()) as archive:
+            packet = json.loads(archive.read("claim_packet.json"))
+            self.assertIsNone(packet["totals"]["shelf_run_m"])
+            self.assertIsNone(packet["room"]["shelved_wall_area_m2"])
+            self.assertTrue(
+                any(
+                    "usable wall calibration" in row["reason"]
+                    for row in packet["review_queue"]
+                )
             )
 
     def test_provisional_boxes_appear_during_active_capture(self):

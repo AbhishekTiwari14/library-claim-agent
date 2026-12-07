@@ -87,11 +87,13 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 ### M6 — Metric scale and room measurement (about 2 hours)
 - [x] Implement manual known-size rectangular calibration for a saved spine frame.
 - [x] Verify perspective correction and spine height/thickness on synthetic angled geometry.
-- [ ] Calculate shelf run from reconciled shelf/book positions.
+- [x] Verify manually marked, calibrated shelf run across levels, with repeat spans counted once.
 - [ ] Derive room floor/wall/shelved-wall areas only where geometry is observable.
 - [x] Export null spine dimensions and a review reason without usable calibration.
 - [x] Verify single-wall width, height and area from a flush reference on a synthetic angled frame through the browser ZIP.
 - [x] Verify rectangular-room floor area and gross wall area from two confirmed adjacent wall calibrations on a synthetic fixture.
+- [x] Verify calibrated shelved wall area as the union of overlapping footprints on a synthetic fixture.
+- [ ] Evaluate shelf run and shelved wall area against the whole-room ground truth.
 - [ ] Compare the single-wall estimate against independent tape measurements.
 - [ ] Compare two-wall room estimates against independent tape measurements in the evaluation room.
 - [ ] Compare against tape measurements and 20-spine sample.

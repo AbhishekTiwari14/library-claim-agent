@@ -19,13 +19,17 @@ from claim_agent.storage import Storage
 WALL_WIDTH_PX, WALL_HEIGHT_PX = 640, 520
 
 
+def project_wall(x, y, *, second_view=False):
+    if second_view:
+        scale = 1 + 0.11 * x + 0.035 * y
+        return ((82 + 140 * x + 30 * y) / scale, (62 + 17 * x + 151 * y) / scale)
+    scale = 1 + 0.12 * x + 0.025 * y
+    return ((78 + 155 * x + 25 * y) / scale, (65 + 16 * x + 156 * y) / scale)
+
+
 def angled_wall_fixture(width_m=4.2, height_m=2.7, *, second_view=False):
     def project(x, y):
-        if second_view:
-            scale = 1 + 0.11 * x + 0.035 * y
-            return ((82 + 140 * x + 30 * y) / scale, (62 + 17 * x + 151 * y) / scale)
-        scale = 1 + 0.12 * x + 0.025 * y
-        return ((78 + 155 * x + 25 * y) / scale, (65 + 16 * x + 156 * y) / scale)
+        return project_wall(x, y, second_view=second_view)
 
     boundary = [
         project(x, y)

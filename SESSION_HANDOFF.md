@@ -3,6 +3,25 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Calibrated shelf run and shelved wall area
+
+After End sweep, **Measure shelving** reuses a wall calibration on its exact saved frame. The operator marks two horizontal endpoints per shelf level, two opposite corners per rectangular footprint, and confirms the marks lie on the wall plane. The app retains each wall slot, source frame, reference, selected points, method and measured spans. Shelf run adds the horizontal span of each physical shelf once. Endpoint pairs at the same level and within 2 cm at both span ends count once. Ambiguous same-level overlaps go to review. Wall coverage is the union of the marked rectangles after perspective correction. Across-wall totals cover the annotated walls, and the app requires confirmed adjacency to combine two walls. Changing the calibration invalidates the corresponding saved estimates.
+
+The angled fixture has 2.00 m and 1.50 m shelf spans on separate levels and includes a reverse-order repeat of the first span. Its two 3.00 m² footprints overlap by 1.00 m². Exact marks produced **3.50 m shelf run** and **5.00 m² shelved wall area**. Chrome End sweep and manual shelving clicks produced **3.4983 m** and **4.9894 m²**. Its ZIP kept the frame byte-for-byte and linked it from the report. The uncalibrated wall selection exported null totals and an evidence-linked review reason. Focused API tests also verified invalid footprint boundaries, stable retries, two-wall aggregation and invalidation after recalibration. [Calibrated fixture ZIP](data/shelving-calibration/shelving-fixture.zip) · [Missing-scale fixture ZIP](data/shelving-calibration/missing-scale-fixture.zip)
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_shelving.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/shelving.js
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All 56 tests passed in 106.550 seconds. Ruff lint and formatting, mypy, the JavaScript syntax checks and the staged whitespace check passed. Physical shelf spans and coverage still need comparison with independent ground truth. A front edge extending away from the wall uses a different plane and needs separate calibration.
+
 ## Rectangular-room areas from two walls
 
 After End sweep, **Measure room walls** uses the same reference and corner picker for two wall faces. The app saves both frame IDs, links, reference dimensions and wall corners. It asks the operator to confirm rectangular shape and that the walls meet at a corner. Changing either saved selection clears the pair confirmation. A legacy single wall stays available in its original packet field.
