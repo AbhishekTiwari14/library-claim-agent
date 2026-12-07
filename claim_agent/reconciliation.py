@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from .alignment import Alignment, Box, Features, align, features
+from .book_evidence import panel_like_region
 from .models import Book, Frame, FrameBookBox, Reconciliation, Review
 from .storage import Storage
 
@@ -148,20 +149,61 @@ def review(frame: Frame, index: int, evidence: FrameBookBox, reason: str) -> Rev
     )
 
 
+def admission_candidates(
+    frame: Frame,
+    data: bytes,
+    observations: list[FrameBookBox],
+    duplicate_targets: dict[Box, Box],
+) -> tuple[list[tuple[int, FrameBookBox]], list[Review]]:
+    candidates: list[tuple[int, FrameBookBox]] = []
+    reviews = []
+    with Image.open(BytesIO(data)) as source:
+        image = source.convert("RGB")
+    # YOLO proposes boxes in descending confidence order. Preserve their original indices.
+    for index, observation in enumerate(observations):
+        bbox = observation.bbox_xyxy
+        overlapping = [
+            prior.bbox_xyxy
+            for _, prior in candidates
+            if iou(bbox, prior.bbox_xyxy) >= 0.70
+        ]
+        if overlapping:
+            if len(overlapping) == 1:
+                duplicate_targets[bbox] = overlapping[0]
+            reason = "Overlapping book proposal in the same frame held as a likely duplicate."
+        elif panel_like_region(image, bbox):
+            reason = "A broad, low-detail colored surface dominates this box. Confirm there is a physical book before counting it."
+        else:
+            candidates.append((index, observation))
+            continue
+        reviews.append(review(frame, index, observation, reason))
+    return candidates, reviews
+
+
 def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
     inputs = store.reconciliation_inputs(sweep_id)
     if isinstance(inputs, Reconciliation):
         return inputs
 
     tracks: list[Track] = []
+    duplicate_targets: dict[str, dict[Box, Box]] = {}
     reviews: list[Review] = []
     anchor: ShelfView | None = None
     for frame, observations in inputs:
         if not observations:
             continue
         data = store.evidence_bytes(sweep_id, frame)
+        frame_duplicates: dict[Box, Box] = {}
+        admitted, admission_reviews = admission_candidates(
+            frame, data, observations, frame_duplicates
+        )
+        if frame_duplicates:
+            duplicate_targets[frame.frame_ref] = frame_duplicates
+        reviews.extend(admission_reviews)
+        if not admitted:
+            continue
         view = ShelfView(
-            frame, data, thumbnail(data), [box.bbox_xyxy for box in observations]
+            frame, data, thumbnail(data), [box.bbox_xyxy for _, box in admitted]
         )
         projected: list[Box] = []
         aligned = None
@@ -175,7 +217,7 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
                         box,
                         "Frame overlap could not be verified. Confirm whether this is an existing or additional book.",
                     )
-                    for index, box in enumerate(observations)
+                    for index, box in admitted
                 )
                 continue
             projected, aligned = projection
@@ -188,14 +230,12 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
                 for i, prior in enumerate(projected)
                 if (overlap := iou(box.bbox_xyxy, prior)) >= 0.30
             ]
-            for box in observations
+            for _, box in admitted
         ]
         claims = Counter(i for matches in candidates for i, _ in matches)
         updates: dict[int, Box] = {}
         new_tracks = []
-        for index, (box, matches) in enumerate(
-            zip(observations, candidates, strict=True)
-        ):
+        for (index, box), matches in zip(admitted, candidates, strict=True):
             if not matches and (aligned is None or aligned.supports_new(box.bbox_xyxy)):
                 book = Book(
                     id=uuid5(frame.id, f"book:{index}"),
@@ -240,8 +280,12 @@ def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
         evidence = FrameBookBox(
             frame_ref=exclusion.frame_ref, bbox_xyxy=exclusion.bbox_xyxy
         )
+        target_box = duplicate_targets.get(exclusion.frame_ref, {}).get(
+            exclusion.bbox_xyxy, exclusion.bbox_xyxy
+        )
+        target = FrameBookBox(frame_ref=exclusion.frame_ref, bbox_xyxy=target_box)
         linked = [
-            track.book.id for track in tracks if evidence in track.book.observations
+            track.book.id for track in tracks if target in track.book.observations
         ]
         if len(linked) == 1:
             excluded_ids.add(linked[0])

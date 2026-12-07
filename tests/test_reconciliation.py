@@ -107,6 +107,74 @@ def run_fixture(client, copies, second_observations):
 
 
 class ReconciliationTest(unittest.TestCase):
+    def test_overlapping_proposal_and_flat_panel_stay_out_of_inventory(self):
+        image = Image.new("RGB", (300, 190), "#ddd9cd")
+        draw = ImageDraw.Draw(image)
+        draw.text((8, 6), "SYNTHETIC ADMISSION FIXTURE", fill="black")
+        draw.rectangle((35, 35, 79, 169), fill="#555555")
+        draw.rectangle((73, 39, 79, 163), fill="#d4cfbb")
+        draw.rectangle((180, 30, 269, 174), fill="#18946e")
+        stream = BytesIO()
+        image.save(stream, "PNG")
+        book, duplicate, panel = (
+            [35, 35, 80, 170],
+            [39, 35, 84, 170],
+            [180, 30, 270, 175],
+        )
+        proposals = [
+            {"bbox_xyxy": box, "confidence": score, "status": "unidentified"}
+            for box, score in zip(
+                (book, duplicate, panel), (0.85, 0.72, 0.66), strict=True
+            )
+        ]
+        with TemporaryDirectory() as tmp, TestClient(create_app(Path(tmp))) as client:
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            frame = (
+                client.post(
+                    base + "/frames",
+                    data={"captured_at": EPOCH.isoformat()},
+                    files={"image": ("synthetic.png", stream.getvalue(), "image/png")},
+                )
+                .raise_for_status()
+                .json()
+            )
+            with patch(
+                "claim_agent.detection.detect_frame", return_value=(proposals, [])
+            ):
+                analysis = (
+                    client.post(base + "/analysis/" + frame["id"])
+                    .raise_for_status()
+                    .json()
+                )
+            self.assertEqual(analysis["books"], proposals)
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=1)).isoformat(),
+                    "duration_s": 1,
+                },
+            ).raise_for_status()
+            reconciled = client.post(base + "/reconcile").raise_for_status().json()
+            bundle = client.get(base + "/export").raise_for_status().content
+        with ZipFile(BytesIO(bundle)) as archive:
+            packet = json.loads(archive.read("claim_packet.json"))
+            self.assertEqual(archive.read(frame["frame_ref"]), stream.getvalue())
+        self.assertEqual(packet["totals"]["book_count"], 1)
+        (line,) = packet["books"]
+        self.assertIsNone(line["title"])
+        self.assertEqual(line["status"], "unidentified")
+        self.assertEqual(
+            line["observations"], [{"frame_ref": frame["frame_ref"], "bbox_xyxy": book}]
+        )
+        review_reasons = {
+            tuple(row["evidence"]["bbox_xyxy"]): row["reason"]
+            for row in reconciled["review_queue"]
+            if row.get("evidence")
+        }
+        self.assertIn("likely duplicate", review_reasons[tuple(duplicate)])
+        self.assertIn("surface dominates", review_reasons[tuple(panel)])
+
     def test_feature_alignment_supports_scaled_book_and_distinct_second_book(self):
         original = Image.new("RGB", (480, 320), "#d2d9e1")
         left = (96, 60, 171, 231)

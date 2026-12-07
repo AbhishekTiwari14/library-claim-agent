@@ -3,6 +3,35 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Thirteen-book desk sweep replay
+
+The local replay sent all 11 original frames through the FastAPI frame, analysis, completion, reconciliation and ZIP routes in temporary storage. YOLOv10n ONNX, 640 × 640 input and confidence 0.25 were fixed. All 11 book proposals matched the saved detector boxes and scores. Every exported evidence frame in both ZIPs matched its original SHA-256. The original sweep was left intact.
+
+| Book result against 13 physical books | Before | After |
+| --- | ---: | ---: |
+| Correct physical matches | 1 | 1 |
+| Misses | 12 | 12 |
+| Duplicate inventory lines | 1 | 0 |
+| False-positive inventory lines | 1 | 0 |
+| Exported book count | 3 | 1 |
+
+Frame 3 had two proposals for the same outer book with IoU 0.837. Reconciliation now retains the first confidence-ranked proposal and reviews overlapping same-frame proposals at IoU 0.70 or higher. Broad proposals dominated by a connected, saturated, low-detail surface also go to evidence-linked review. This caught the divider proposals in frames 3 and 5. The remaining book has evidence from both frames and its title stays null. The surface check is a heuristic and can hold a genuine plain, saturated cover. Narrow spines and edge-on stacks are exempt from that check.
+
+Frame 9 had a distinct box for the top stacked book and frame 10 had a distinct box for a new upright spine. Both remain held because cross-frame overlap could not be verified. Frame 10 also had a valid repeat of the already counted book. The other ten missed books lacked a verified standalone box. Five later proposals remain held for overlap and one redundant stack-wide proposal now goes to same-frame duplicate review.
+
+```powershell
+.venv\Scripts\python.exe data\pilot-13\replay.py before
+.venv\Scripts\python.exe data\pilot-13\replay.py after
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_reconciliation.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+git diff --cached --check
+```
+
+Measured reconciliation time was 2.99 s before and 4.36 s after. The after run shared the machine with tests, so these are individual timings. The focused reconciliation suite passed all five tests, and all 58 tests passed in 147.356 s. Ruff lint and formatting and mypy passed. A separate synthetic check confirmed that an exclusion recorded against a suppressed duplicate still removes its surviving inventory line. The private frames, manual labels, replay script, scored holds and ZIPs remain under ignored `data/pilot-13/`.
+
 ## Live blur recapture and spoken exclusions
 
 Saved frames now carry a blur clue based on the variance of a Laplacian on grayscale at a maximum edge of 480 px. The first frame of the saved five-book desk pilot scored 179.68 with contrast 74.28, and the other ten scored 282.65–598.44. The desk starting thresholds are sharpness below 220 and grayscale standard deviation at least 18. The client moves the next capture to four seconds after the blur cue and throttles repeated cues to at most one per 12 seconds. Both source and follow-up stay saved, and the detected blur is a recapture cue for this setup.
