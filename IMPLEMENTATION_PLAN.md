@@ -108,6 +108,7 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 - [ ] Establish primary-market coverage for the evaluation inventory and verify used-market prices where available.
 - [ ] Label converted values; do not silently substitute them for local listings.
 - [ ] Retrieve local prices for same 10 books in second country.
+  - [Pricing-stage evaluation](benchmarks/pricing-stage/README.md) attempted the same ten hand-read copy IDs in both markets. US coverage was eight new and eight used. IDs 4 and 6 had no verified US-local offer.
 - [ ] Route rare/signed/antiquarian books to appraisal.
 - [x] Route user-recorded artwork and portraits to appraisal until a print is explicitly confirmed.
 - [x] Verify a sourced India/INR non-book range using two comparable mug listings and export it through the browser flow.

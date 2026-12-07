@@ -3,6 +3,12 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## India and US pricing-stage evaluation
+
+The separate evaluation used the ten supplied hand-read copy IDs `1, 2, 3, 4, 6, 7, 8, 10, 11, 13`. Comparable offers covered 10 new and 6 used books in India (6 with both), and 8 new and 8 used in the US (8 with both). India used offers were unverified for IDs 3, 4, 6 and 13. Both US offer types were unverified for IDs 4 and 6. All 40 slots are recorded, including blank prices and their review reasons. Every accepted offer is a work-level replacement equivalent in the local currency. Captured edition, ISBN and binding remain unknown. The evaluation leaves automatic sweep metrics and claim totals independent. [Pricing-stage report](benchmarks/pricing-stage/README.md) · [Offer evidence](benchmarks/pricing-stage/offers.csv)
+
+The CSV check confirmed the exact ten IDs in all four market-and-condition combinations, checked currency, date, positive amounts, source URLs, condition and ISBN checksums where supplied, and recalculated the coverage above. The command `.venv\Scripts\python.exe -m unittest discover -s tests -v` passed all 58 tests in 134.466 s. The DOM and indexed results were checked on 2026-12-07. Some direct retailer requests returned an access error, so the comparison includes offers verified from indexed retailer pages and does not claim checkout availability.
+
 ## Thirteen-book desk sweep replay
 
 The local replay sent all 11 original frames through the FastAPI frame, analysis, completion, reconciliation and ZIP routes in temporary storage. YOLOv10n ONNX, 640 × 640 input and confidence 0.25 were fixed. All 11 book proposals matched the saved detector boxes and scores. Every exported evidence frame in both ZIPs matched its original SHA-256. The original sweep was left intact.
