@@ -17,6 +17,9 @@
       <legend>Manual calibration</legend>
       <div class="measurement-fields">
         <div id="book-field"><label>Book<select id="book"></select></label></div>
+        <div id="wall-field" hidden>
+          <label>Wall to measure<select id="wall-slot"><option value="first">Wall 1</option><option value="second">Wall 2</option></select></label>
+        </div>
         <label>Saved frame<select id="frame"></select></label>
         <label>Reference width (cm)<input id="width" type="number" step="any"></label>
         <label>Reference height (cm)<input id="height" type="number" step="any"></label>
@@ -33,6 +36,15 @@
     </fieldset>
   </form>
   <p id="result" role="status"></p>
+  <form id="room-confirmation" hidden>
+    <fieldset id="room-controls" disabled>
+      <legend>Room geometry</legend>
+      <label class="plane"><input id="rectangular-room" type="checkbox"> The room is rectangular</label>
+      <label class="plane"><input id="adjacent-walls" type="checkbox"> The measured walls meet at a corner</label>
+      <p><button type="submit">Save room confirmations</button></p>
+      <p id="room-result" role="status"></p>
+    </fieldset>
+  </form>
 </main>
 </body>
 </html>

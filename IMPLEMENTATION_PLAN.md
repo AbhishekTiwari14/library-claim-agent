@@ -91,7 +91,9 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 - [ ] Derive room floor/wall/shelved-wall areas only where geometry is observable.
 - [x] Export null spine dimensions and a review reason without usable calibration.
 - [x] Verify single-wall width, height and area from a flush reference on a synthetic angled frame through the browser ZIP.
+- [x] Verify rectangular-room floor area and gross wall area from two confirmed adjacent wall calibrations on a synthetic fixture.
 - [ ] Compare the single-wall estimate against independent tape measurements.
+- [ ] Compare two-wall room estimates against independent tape measurements in the evaluation room.
 - [ ] Compare against tape measurements and 20-spine sample.
 
 **Exit condition:** method and error are documented; no uncalibrated centimetre claims.

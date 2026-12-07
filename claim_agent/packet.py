@@ -2,7 +2,7 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlsplit
 
-from .models import ART_CATEGORIES, Book, Item, Packet, Price, Totals
+from .models import ART_CATEGORIES, Book, Item, Packet, Price, Room, Totals
 
 
 def accepted_price(price: Price, currency: str, market: str, condition: str) -> bool:
@@ -135,6 +135,54 @@ def item_value_cell(item: Item, currency: str, market: str) -> str:
     return f"<td>{escape(currency)} {value}<br>" + "<br>".join(sources) + "</td>"
 
 
+def room_geometry_html(room: Room) -> str:
+    rows = []
+    for label, wall, link in (
+        ("Wall 1", room.wall_measurement, "Open wall measurement frame"),
+        (
+            "Wall 2",
+            room.adjacent_wall_measurement,
+            "Open adjacent wall measurement frame",
+        ),
+    ):
+        if not wall:
+            continue
+        if wall.width_m is None or wall.height_m is None or wall.area_m2 is None:
+            estimate = escape(wall.review_reason or "Measurement unavailable.")
+        else:
+            estimate = (
+                f"{wall.width_m:.3f} m wide, {wall.height_m:.3f} m high, {wall.area_m2:.3f} m². "
+                f"Manual planar calibration ({wall.confidence} confidence)."
+            )
+        rows.append(
+            f'<p>{label}. {estimate} <a href="{escape(wall.frame_ref)}">{link}</a></p>'
+        )
+
+    if (
+        room.length_m is not None
+        and room.width_m is not None
+        and room.height_m is not None
+        and room.floor_area_m2 is not None
+        and room.wall_area_m2 is not None
+        and room.floor_area_ft2 is not None
+        and room.wall_area_ft2 is not None
+    ):
+        rows.append(
+            f"<p>Room estimate from two calibrated adjacent walls. "
+            f"{room.length_m:.3f} m long, {room.width_m:.3f} m wide, {room.height_m:.3f} m high. "
+            f"Floor area {room.floor_area_m2:.3f} m² ({room.floor_area_ft2:.2f} ft²). "
+            f"Gross wall area {room.wall_area_m2:.3f} m² ({room.wall_area_ft2:.2f} ft²). "
+            "Gross wall area includes doors and windows.</p>"
+        )
+    elif room.geometry_review_reason:
+        rows.append(
+            f"<p>Whole-room areas unavailable. {escape(room.geometry_review_reason)}</p>"
+        )
+    else:
+        rows.append("<p>No calibrated room measurement is available.</p>")
+    return "".join(rows)
+
+
 def report_html(packet_json: str) -> str:
     packet = Packet.model_validate_json(packet_json)
     sweep, totals = packet.sweep, packet.totals
@@ -183,20 +231,6 @@ def report_html(packet_json: str) -> str:
         if item_rows
         else ""
     )
-    wall = packet.room.wall_measurement
-    if (
-        wall
-        and wall.width_m is not None
-        and wall.height_m is not None
-        and wall.area_m2 is not None
-    ):
-        wall_report = (
-            f"<p>Selected wall estimate: {wall.width_m:.3f} m wide, {wall.height_m:.3f} m high, "
-            f"{wall.area_m2:.3f} m². Manual planar calibration ({wall.confidence} confidence). "
-            f'<a href="{escape(wall.frame_ref)}">Open wall measurement frame</a></p>'
-        )
-    else:
-        wall_report = "<p>No calibrated wall measurement is available.</p>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Library claim packet</title></head>
 <body><h1>Library claim packet</h1>
@@ -212,8 +246,8 @@ Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 <th>Spine dimensions</th><th>New replacement</th><th>Used market</th></tr></thead>
 <tbody>{rows}</tbody></table>
 {item_table}
-<h2>Room geometry</h2>{wall_report}
+<h2>Room geometry</h2>{room_geometry_html(packet.room)}
 <h2>Review queue</h2><ul>{reviews}</ul>
-<p>Whole-room floor area, total wall area and shelf run are unavailable in this export.</p>
+<p>Shelf run is unavailable in this export.</p>
 <p><a href="claim_packet.json">Open claim packet JSON</a></p></body></html>
 """

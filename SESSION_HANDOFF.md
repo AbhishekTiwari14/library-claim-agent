@@ -3,6 +3,33 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Rectangular-room areas from two walls
+
+After End sweep, **Measure room walls** uses the same reference and corner picker for two wall faces. The app saves both frame IDs, links, reference dimensions and wall corners. It asks the operator to confirm rectangular shape and that the walls meet at a corner. Changing either saved selection clears the pair confirmation. A legacy single wall stays available in its original packet field.
+
+The longer wall width is the room length. The other is the room width. The app uses the average ceiling height when the measured heights differ by at most **0.10 m**, inclusive. Floor area is length × width. Gross wall area is 2 × (length + width) × mean height and includes doors and windows. The ZIP reports both areas in m² and ft². The area estimate relies on the operator's shape and adjacency confirmations and has low qualitative confidence. Shelf run and shelved-wall area remain unknown.
+
+| Verification | Floor area | Gross wall area |
+|---|---:|---:|
+| Exact points, synthetic 4.20 × 3.60 × 2.70 m room | 15.1200 m² | 42.1200 m² |
+| Chrome End sweep, manual clicks, confirmation and ZIP | 15.2551 m² | 42.3753 m² |
+| Missing second wall or 0.210 m height difference | null | null |
+
+The Chrome ZIP contained both original saved JPEGs byte-for-byte and the HTML linked both. The focused tests also covered an inclusive 0.100 m difference, declined shape or adjacency confirmations, two marks on the same wall in one frame, retries, and reading a prior single-wall database. No physical room comparison was run. [Synthetic API ZIP](data/room-geometry/synthetic-rectangular-room.zip) · [Extracted report](data/room-geometry/export/report.html)
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_wall_measurement.py -v
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\ruff.exe check claim_agent tests
+.venv\Scripts\ruff.exe format --check claim_agent tests
+.venv\Scripts\mypy.exe --check-untyped-defs claim_agent tests
+node --check claim_agent/static/measure.js
+node --check claim_agent/static/sweep.js
+git diff --cached --check
+```
+
+All six focused geometry tests passed. The full suite passed all 52 tests in 99.801 seconds, along with Ruff lint and formatting, mypy, both JavaScript syntax checks and the staged whitespace check.
+
 ## Single-wall geometry
 
 **Measure one wall** is available after End sweep for any sweep with a saved frame. The shared calibration screen takes a rectangle flush with the wall and all four visible wall corners in that same frame. The homography estimates wall width, height and area by averaging opposing rectified edges. The ZIP records `room.wall_measurement` with the source frame ID and relative link, the reference size, the pixel corners, the measured edges, the method and a qualitative confidence. An unusable selection saves null dimensions and an evidence-linked reason. Whole-room dimensions, floor area, total wall area and shelf run remain unknown.

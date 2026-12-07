@@ -142,75 +142,104 @@ class BrowserCaptureTest(unittest.TestCase):
             self.assertEqual(archive.read(book["spine_measurement"]["frame_ref"]), data)
             self.assertEqual(book["spine_measurement"]["frame_id"], frame["id"])
 
-    def test_end_sweep_wall_calibration_and_zip(self):
-        image, reference, boundary = angled_wall_fixture()
+    def test_end_sweep_two_wall_calibration_and_zip(self):
+        walls = (angled_wall_fixture(), angled_wall_fixture(3.6, 2.7, second_view=True))
         page = self.page
         page.set_viewport_size({"width": 900, "height": 920})
         page.evaluate(
             """({width, height, data}) => {
+              let index = 0;
+              window.showAdjacentWall = () => { index = 1; };
               navigator.mediaDevices.getUserMedia = async ({ video }) => {
                 if (!video) return new AudioContext().createMediaStreamDestination().stream;
-                const image = new Image();
-                image.src = 'data:image/png;base64,' + data;
-                await image.decode();
+                const images = data.map(bytes => {
+                  const image = new Image();
+                  image.src = 'data:image/png;base64,' + bytes;
+                  return image;
+                });
+                await Promise.all(images.map(image => image.decode()));
                 const canvas = document.createElement('canvas');
                 canvas.width = width; canvas.height = height;
                 const context = canvas.getContext('2d');
-                setInterval(() => context.drawImage(image, 0, 0), 100);
+                setInterval(() => context.drawImage(images[index], 0, 0), 100);
                 return canvas.captureStream(10);
               };
             }""",
             {
                 "width": WALL_WIDTH_PX,
                 "height": WALL_HEIGHT_PX,
-                "data": b64encode(image).decode(),
+                "data": [b64encode(image).decode() for image, _, _ in walls],
             },
         )
         page.get_by_role("button", name="Start sweep").click()
-        evidence = page.locator("#frames a").first
-        expect(evidence).to_be_visible()
-        href = evidence.get_attribute("href")
-        assert href is not None
-        response = self.api.get(href).raise_for_status()
-        page.get_by_role("button", name="End sweep").click()
-        page.get_by_role("link", name="Measure one wall").click(timeout=25000)
-        canvas = page.locator("#corners")
-        expect(canvas).to_be_visible()
-        page.get_by_label("Reference width (cm)").fill("110")
-        page.get_by_label("Reference height (cm)").fill("80")
-        page.get_by_label("The reference face and wall share a plane").check()
-        bounds = canvas.bounding_box()
-        assert bounds is not None
-        for x, y in reference + boundary:
-            canvas.click(
-                position={
-                    "x": x * bounds["width"] / WALL_WIDTH_PX,
-                    "y": y * bounds["height"] / WALL_HEIGHT_PX,
-                }
+        frames = page.locator("#frames a")
+        expect(frames.first).to_be_visible()
+        page.evaluate("window.showAdjacentWall()")
+        expect(frames).to_have_count(2, timeout=15000)
+        original = {}
+        for href in frames.evaluate_all(
+            "anchors => anchors.map(anchor => anchor.getAttribute('href'))"
+        ):
+            original["frames/" + href.split("/")[-1]] = (
+                self.api.get(href).raise_for_status().content
             )
-        page.get_by_role("button", name="Save measurement").click()
-        expect(page.get_by_role("status")).to_contain_text("Saved wall estimate")
+        page.get_by_role("button", name="End sweep").click()
+        page.get_by_role("link", name="Measure room walls").click(timeout=25000)
+        canvas = page.locator("#corners")
+        for i, (_, reference, boundary) in enumerate(walls):
+            if i == 1:
+                expect(page.locator("#room-result")).to_contain_text(
+                    "Wall 2 is missing"
+                )
+                page.get_by_label("Wall to measure").select_option("second")
+                page.get_by_role("combobox", name="Saved frame").select_option(index=1)
+            expect(canvas).to_be_visible()
+            page.get_by_label("Reference width (cm)").fill("110")
+            page.get_by_label("Reference height (cm)").fill("80")
+            page.get_by_label("The reference face and wall share a plane").check()
+            bounds = canvas.bounding_box()
+            assert bounds is not None
+            for x, y in reference + boundary:
+                canvas.click(
+                    position={
+                        "x": x * bounds["width"] / WALL_WIDTH_PX,
+                        "y": y * bounds["height"] / WALL_HEIGHT_PX,
+                    }
+                )
+            page.get_by_role("button", name="Save measurement").click()
+            expect(page.locator("#result")).to_contain_text("Saved wall estimate")
+        expect(page.locator("#room-result")).to_contain_text(
+            "Confirm that the room is rectangular"
+        )
+        page.get_by_label("The room is rectangular").check()
+        page.get_by_label("The measured walls meet at a corner").check()
+        page.get_by_role("button", name="Save room confirmations").click()
+        expect(page.locator("#room-result")).to_contain_text("Estimated floor area")
         page.reload()
-        expect(page.get_by_role("status")).to_contain_text("Saved wall estimate")
+        expect(page.locator("#room-result")).to_contain_text("Gross wall area")
         with page.expect_download() as event:
             page.get_by_role("link", name="Download claim packet").click()
         with ZipFile(event.value.path()) as archive:
             packet = json.loads(archive.read("claim_packet.json"))
-            wall = packet["room"]["wall_measurement"]
-            self.assertAlmostEqual(wall["width_m"], 4.2, delta=0.15)
-            self.assertAlmostEqual(wall["height_m"], 2.7, delta=0.10)
-            self.assertAlmostEqual(wall["area_m2"], 11.34, delta=0.50)
-            self.assertIsNone(packet["room"]["floor_area_m2"])
-            self.assertIsNone(packet["room"]["wall_area_m2"])
-            (frame,) = packet["frames"]
-            self.assertEqual(wall["frame_ref"], frame["frame_ref"])
-            self.assertEqual(response.content, archive.read(wall["frame_ref"]))
-            self.assertEqual(sha256(response.content).hexdigest(), frame["sha256"])
-            self.assertIn(
-                "Open wall measurement frame", archive.read("report.html").decode()
+            room = packet["room"]
+            self.assertAlmostEqual(room["floor_area_m2"], 15.12, delta=0.50)
+            self.assertAlmostEqual(room["wall_area_m2"], 42.12, delta=1.50)
+            self.assertEqual(
+                room["geometry_confirmation"],
+                {"rectangular_room": True, "adjacent_walls": True},
             )
+            for key, frame in zip(
+                ("wall_measurement", "adjacent_wall_measurement"),
+                packet["frames"],
+                strict=True,
+            ):
+                ref = frame["frame_ref"]
+                self.assertEqual(room[key]["frame_ref"], ref)
+                self.assertEqual(original[ref], archive.read(ref))
+                self.assertEqual(sha256(original[ref]).hexdigest(), frame["sha256"])
+                self.assertIn(f'href="{ref}"', archive.read("report.html").decode())
             print(
-                f"Synthetic wall browser estimate {wall['width_m']} m × {wall['height_m']} m, {wall['area_m2']} m²",
+                f"Synthetic room browser estimate {room['length_m']} x {room['width_m']} x {room['height_m']} m. Floor {room['floor_area_m2']} m2. Gross walls {room['wall_area_m2']} m2.",
                 flush=True,
             )
 

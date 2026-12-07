@@ -5,7 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import perf_counter
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from zipfile import ZipFile
 
@@ -31,6 +31,8 @@ from .models import (
     ItemValuationEvidence,
     Packet,
     Reconciliation,
+    Room,
+    RoomGeometryConfirmation,
     SpineMeasurement,
     SpineMeasurementInput,
     SweepInput,
@@ -101,7 +103,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return FileResponse(assets / "measure.html")
 
     @app.post(base + "/wall-measurement")
-    def save_wall(sweep_id: UUID, selection: WallMeasurementInput) -> WallMeasurement:
+    def save_wall(
+        sweep_id: UUID,
+        selection: WallMeasurementInput,
+        slot: Literal["first", "second"] = "first",
+    ) -> WallMeasurement:
         packet = store.packet(sweep_id)
         frame = next(
             (frame for frame in packet.frames if frame.id == selection.frame_id), None
@@ -111,8 +117,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         started = perf_counter()
         result = measure_wall(frame, store.evidence_bytes(sweep_id, frame), selection)
         result.processing_ms = round((perf_counter() - started) * 1000, 2)
-        store.save_wall_measurement(sweep_id, result)
+        store.save_wall_measurement(sweep_id, result, slot)
         return result
+
+    @app.post(base + "/room-confirmation")
+    def confirm_room(sweep_id: UUID, confirmation: RoomGeometryConfirmation) -> Room:
+        store.save_room_confirmation(sweep_id, confirmation)
+        return store.packet(sweep_id).room
 
     @app.post(base + "/books/{book_id}/spine-measurement")
     def save_measurement(

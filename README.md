@@ -78,11 +78,13 @@ During capture, include a rectangle with measured width and height. Keep its fac
 
 OpenCV maps the four reference corners to a metric plane. The app averages the two corrected edges for each dimension. It records the frame ID, original pixel coordinates, reference dimensions, individual edge lengths, method, confidence and processing time. API callers can submit the same inputs to `POST /api/sweeps/{sweep_id}/books/{book_id}/spine-measurement`. The confirmation relies on the operator to verify the shared plane. If no reference is submitted or the geometry is unusable, the export carries null dimensions and a review reason. Room geometry and shelf run are outside this calibration. Physical accuracy still needs a tape-measure check.
 
-## Measure one wall from a saved frame
+## Measure a rectangular room from two adjacent walls
 
-After **End sweep**, choose **Measure one wall**. Select a frame showing all four wall corners and a known-size rectangle flush with that wall. Enter only the reference rectangle's dimensions in centimetres and confirm the shared plane. Mark the rectangle in perimeter order, starting along its known width, then mark the wall's top-left, top-right, bottom-right and bottom-left corners.
+After **End sweep**, choose **Measure room walls**. For each wall, select a saved frame showing all four wall corners and a known-size rectangle flush with that wall. Enter only the reference rectangle's dimensions in centimetres and confirm the shared plane. Mark the rectangle in perimeter order, starting along its known width, then mark the wall's top-left, top-right, bottom-right and bottom-left corners.
 
-The ZIP records the selected wall's estimated width and height in metres and its area in square metres under `room.wall_measurement`. It includes the frame, selected corners, edge lengths and method. An unusable selection saves null values and a review reason. Whole-room floor area and total wall area stay unknown. For a physical accuracy check, record the wall's independent tape measurements in the evaluation sheet and use only the rectangle size in the app.
+Save both walls, then confirm that the room is rectangular and that the walls meet at a corner. The app uses the longer wall width as room length and the other as room width. It uses the mean ceiling height only when the two heights differ by at most **0.10 m**. Floor area is length × width. Gross wall area is 2 × (length + width) × height and includes door and window openings. The ZIP keeps both calibrated walls and evidence links under `room.wall_measurement` and `room.adjacent_wall_measurement`. Unusable walls, unconfirmed geometry and heights outside tolerance leave whole-room measurements null with a review reason. Changing a saved wall requires confirming the pair again.
+
+For a physical accuracy check, record independent tape measurements in the evaluation sheet and use only the reference rectangle sizes in the app.
 
 ## Reading the packet
 

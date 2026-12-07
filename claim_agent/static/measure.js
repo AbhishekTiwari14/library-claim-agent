@@ -4,6 +4,7 @@ const wallMode = new URLSearchParams(location.search).get("target") === "wall";
 const canvas = byId("corners");
 const context = canvas.getContext("2d");
 const bookSelect = byId("book");
+const wallSelect = byId("wall-slot");
 const frameSelect = byId("frame");
 const result = byId("result");
 let packet, image;
@@ -11,14 +12,17 @@ let points = [];
 
 byId("export").href = base + "/export";
 if (wallMode) {
-  document.title = byId("heading").textContent = "Measure one wall";
-  byId("description").textContent = "Choose a saved frame that shows all four wall boundaries and a known-size rectangle flush with that wall.";
+  document.title = byId("heading").textContent = "Measure room walls";
+  byId("description").textContent = "For each adjacent wall, choose a frame showing all four wall corners and a known-size rectangle flush with that wall.";
   byId("book-field").hidden = true;
+  byId("wall-field").hidden = false;
+  byId("room-confirmation").hidden = false;
   byId("plane-label").textContent = "The reference face and wall share a plane";
 }
 
 const selectedBook = () => wallMode ? null : packet.books[Number(bookSelect.value)];
-const savedMeasurement = () => wallMode ? packet.room.wall_measurement : selectedBook()?.spine_measurement;
+const wallKey = () => wallSelect.value === "first" ? "wall_measurement" : "adjacent_wall_measurement";
+const savedMeasurement = () => wallMode ? packet.room[wallKey()] : selectedBook()?.spine_measurement;
 const cornerKey = wallMode ? "wall_corners_px" : "spine_corners_px";
 
 async function request(path, options) {
@@ -26,6 +30,21 @@ async function request(path, options) {
   const data = await response.json();
   if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Request rejected.");
   return data;
+}
+
+function post(path, selection) {
+  return request(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(selection)
+  });
+}
+
+function showRoom() {
+  const room = packet.room;
+  byId("rectangular-room").checked = room.geometry_confirmation?.rectangular_room ?? false;
+  byId("adjacent-walls").checked = room.geometry_confirmation?.adjacent_walls ?? false;
+  byId("room-result").textContent = room.floor_area_m2 == null
+    ? room.geometry_review_reason ?? "Calibrate two adjacent walls to estimate room areas."
+    : `Estimated floor area ${room.floor_area_m2.toFixed(3)} m². Gross wall area ${room.wall_area_m2.toFixed(3)} m².`;
 }
 
 function showMeasurement(measurement) {
@@ -134,6 +153,7 @@ function listFrames() {
 }
 
 bookSelect.onchange = listFrames;
+wallSelect.onchange = listFrames;
 frameSelect.onchange = chooseFrame;
 canvas.onclick = event => {
   if (!image || points.length === 8 || byId("controls").disabled) return;
@@ -160,19 +180,37 @@ byId("measurement").onsubmit = async event => {
     [cornerKey]: points.slice(4),
   };
   byId("controls").disabled = true;
+  if (wallMode) byId("room-controls").disabled = true;
   try {
-    const path = wallMode ? `${base}/wall-measurement` : `${base}/books/${book.id}/spine-measurement`;
-    const measurement = await request(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(selection),
-    });
-    if (wallMode) packet.room.wall_measurement = measurement;
-    else book.spine_measurement = measurement;
+    const path = wallMode ? `${base}/wall-measurement?slot=${wallSelect.value}` : `${base}/books/${book.id}/spine-measurement`;
+    const measurement = await post(path, selection);
+    if (wallMode) {
+      packet = await request(base + "/packet");
+      showRoom();
+    } else book.spine_measurement = measurement;
     showMeasurement(measurement);
   } catch (error) {
     result.textContent = "Measurement save unconfirmed. " + error.message;
   } finally {
+    byId("controls").disabled = false;
+    if (wallMode) byId("room-controls").disabled = false;
+  }
+};
+
+byId("room-confirmation").onsubmit = async event => {
+  event.preventDefault();
+  byId("room-controls").disabled = true;
+  byId("controls").disabled = true;
+  try {
+    packet.room = await post(base + "/room-confirmation", {
+      rectangular_room: byId("rectangular-room").checked,
+      adjacent_walls: byId("adjacent-walls").checked,
+    });
+    showRoom();
+  } catch (error) {
+    byId("room-result").textContent = "Room confirmation save unconfirmed. " + error.message;
+  } finally {
+    byId("room-controls").disabled = false;
     byId("controls").disabled = false;
   }
 };
@@ -187,6 +225,10 @@ try {
     }
     byId("controls").disabled = false;
     listFrames();
+    if (wallMode) {
+      byId("room-controls").disabled = false;
+      showRoom();
+    }
   } else {
     result.textContent = wallMode ? "There are no saved frames in this sweep." : "There are no books in this sweep to measure.";
   }

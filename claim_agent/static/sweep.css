@@ -21,3 +21,4 @@ a { color: #185543; text-underline-offset: .15em; }
 .plane { display: flex; align-items: center; margin-top: .5rem; }
 .plane input { width: 1.2rem; min-height: 1.2rem; }
 #corners { width: 100%; height: auto; cursor: crosshair; }
+#room-confirmation[hidden] { display: none; }

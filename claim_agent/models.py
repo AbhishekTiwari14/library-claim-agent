@@ -117,6 +117,11 @@ class WallMeasurement(WallMeasurementInput):
     processing_ms: float | None = None
 
 
+class RoomGeometryConfirmation(Input):
+    rectangular_room: StrictBool
+    adjacent_walls: StrictBool
+
+
 class Room(BaseModel):
     length_m: float | None = None
     width_m: float | None = None
@@ -125,9 +130,27 @@ class Room(BaseModel):
     wall_area_m2: float | None = None
     shelved_wall_area_m2: float | None = None
     scale_method: str | None = None
-    confidence: float | None = None
+    confidence: float | Literal["low"] | None = None
+    floor_area_ft2: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    wall_area_ft2: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     wall_measurement: WallMeasurement | None = Field(
         default=None, exclude_if=lambda measurement: measurement is None
+    )
+    adjacent_wall_measurement: WallMeasurement | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    geometry_confirmation: RoomGeometryConfirmation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    geometry_review_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    ceiling_height_tolerance_m: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 

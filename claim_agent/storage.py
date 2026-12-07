@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -22,7 +23,7 @@ from .models import (
     Packet,
     Reconciliation,
     Review,
-    Room,
+    RoomGeometryConfirmation,
     SpineMeasurement,
     Sweep,
     SweepInput,
@@ -30,6 +31,7 @@ from .models import (
     WallMeasurement,
 )
 from .packet import calculate_totals, item_bounds
+from .room_geometry import estimate_room
 
 
 class Storage:
@@ -76,6 +78,12 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS wall_measurements (
                     sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id), result TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS room_geometry (
+                    sweep_id TEXT PRIMARY KEY REFERENCES sweeps(id),
+                    first_wall TEXT, second_wall TEXT, confirmation TEXT
+                );
+                INSERT OR IGNORE INTO room_geometry (sweep_id, first_wall)
+                    SELECT sweep_id, result FROM wall_measurements;
                 CREATE TABLE IF NOT EXISTS items (
                     id TEXT PRIMARY KEY, sweep_id TEXT NOT NULL, frame_ref TEXT NOT NULL,
                     result TEXT NOT NULL,
@@ -339,12 +347,38 @@ class Storage:
             ).fetchall()
         return [Frame(**dict(row)) for row in rows]
 
-    def save_wall_measurement(self, sweep_id: UUID, result: WallMeasurement) -> None:
+    def save_wall_measurement(
+        self, sweep_id: UUID, result: WallMeasurement, slot: Literal["first", "second"]
+    ) -> None:
+        # Column names are chosen here, never taken from a request string.
+        column = "first_wall" if slot == "first" else "second_wall"
+        selection = {"frame_id", "reference", "wall_corners_px"}
         with self.connection(write=True) as db:
+            prior = db.execute(
+                f"SELECT {column} FROM room_geometry WHERE sweep_id=?", (str(sweep_id),)
+            ).fetchone()
+            changed = not (prior and prior[column]) or (
+                WallMeasurement.model_validate_json(prior[column]).model_dump(
+                    include=selection
+                )
+                != result.model_dump(include=selection)
+            )
             db.execute(
-                "INSERT INTO wall_measurements VALUES (?, ?) "
-                "ON CONFLICT(sweep_id) DO UPDATE SET result=excluded.result",
-                (str(sweep_id), result.model_dump_json()),
+                f"INSERT INTO room_geometry (sweep_id, {column}) VALUES (?, ?) "
+                f"ON CONFLICT(sweep_id) DO UPDATE SET {column}=excluded.{column}, "
+                "confirmation=CASE WHEN ? THEN NULL ELSE confirmation END",
+                (str(sweep_id), result.model_dump_json(), changed),
+            )
+
+    def save_room_confirmation(
+        self, sweep_id: UUID, confirmation: RoomGeometryConfirmation
+    ) -> None:
+        with self.connection(write=True) as db:
+            self.sweep_row(db, sweep_id)
+            db.execute(
+                "INSERT INTO room_geometry (sweep_id, confirmation) VALUES (?, ?) "
+                "ON CONFLICT(sweep_id) DO UPDATE SET confirmation=excluded.confirmation",
+                (str(sweep_id), confirmation.model_dump_json()),
             )
 
     @staticmethod
@@ -481,11 +515,21 @@ class Storage:
             }
             items = self.items(db, sweep_id)
             item_reviews = self.tracking_reviews(db, sweep_id) or []
-            wall = db.execute(
-                "SELECT result FROM wall_measurements WHERE sweep_id=?", key
+            geometry = db.execute(
+                "SELECT * FROM room_geometry WHERE sweep_id=?", key
             ).fetchone()
-        wall_measurement = (
-            WallMeasurement.model_validate_json(wall["result"]) if wall else None
+        walls = [
+            WallMeasurement.model_validate_json(geometry[column])
+            if geometry and geometry[column]
+            else None
+            for column in ("first_wall", "second_wall")
+        ]
+        room = estimate_room(
+            walls[0],
+            walls[1],
+            RoomGeometryConfirmation.model_validate_json(geometry["confirmation"])
+            if geometry and geometry["confirmation"]
+            else None,
         )
         books = [
             Book(id=row["id"], frame_ref=row["frame_ref"], status=row["status"])
@@ -497,12 +541,17 @@ class Storage:
         if reconciled is not None:
             books, reviews = reconciled.books, reconciled.review_queue
         reviews.extend(item_reviews)
-        if wall_measurement and wall_measurement.review_reason:
+        if room.geometry_review_reason:
+            evidence = (
+                next((wall for wall in walls if wall and wall.review_reason), None)
+                or walls[0]
+                or walls[1]
+            )
             reviews.append(
                 Review(
                     ref_id=sweep_id,
-                    reason=wall_measurement.review_reason,
-                    frame_ref=wall_measurement.frame_ref,
+                    reason=room.geometry_review_reason,
+                    frame_ref=evidence.frame_ref if evidence else None,
                 )
             )
         for book in books:
@@ -544,7 +593,7 @@ class Storage:
                 duration_s=end["duration_s"] if end else None,
             ),
             frames=frames,
-            room=Room(wall_measurement=wall_measurement),
+            room=room,
             books=books,
             items=items,
             review_queue=reviews,
