@@ -11,7 +11,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 New-Item -ItemType Directory -Force models | Out-Null
 curl.exe -fLsS https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx -o models/yolov10n.onnx
-.venv\Scripts\python.exe -m uvicorn claim_agent.api:create_app --factory --host 127.0.0.1 --port 8000
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgent.ps1
 ```
 
 Open the [sweep screen](http://localhost:8000/) or [interactive API](http://localhost:8000/docs). FastAPI serves the page, uploads and voice WebSocket on port 8000. SQLite metadata and original uploads live in `data/` by default. To use a different directory, set `$env:LIBRARY_CLAIM_DATA` before starting the server.
@@ -22,7 +22,7 @@ In the PowerShell window used to launch Uvicorn, enter a Gemini API key with Liv
 
 ```powershell
 $env:GOOGLE_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Gemini API key' -AsSecureString)).Password
-.venv\Scripts\python.exe -m uvicorn claim_agent.api:create_app --factory --host 127.0.0.1 --port 8000
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgent.ps1
 ```
 
 **Start sweep** requests the rear-facing camera and microphone independently. With voice connected, the guide receives microphone audio, greets the user and answers spoken questions. Evidence images stay on the M2 path. When voice is unavailable, the screen gives a reason, releases the microphone and continues camera capture.
@@ -73,6 +73,8 @@ OpenCV maps the four reference corners to a metric plane. The app averages the t
 ## Reading the packet
 
 Spine OCR uses local Tesseract with its English language data. Install the Windows build and start Uvicorn with `tesseract.exe` on PATH or set `$env:TESSERACT_CMD` to its full path. Run `tesseract --list-langs` to check that `eng` is available. An unavailable engine, unreadable crop or timeout places the line in review and the packet can still be downloaded. [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki) · [English language files](https://github.com/tesseract-ocr/tessdata_fast)
+
+On Windows, `Start-LibraryClaimAgent.ps1` also accepts `-TesseractPath 'C:\path\to\tesseract.exe'`. When no explicit path is configured, it picks up an existing `data\ocr-tools\portable\tesseract.exe` or leaves OCR to resolve Tesseract on PATH. The launcher reads optional Gemini settings from `.env` into the same server process environment.
 
 Each `spine_reading` records the primary frame, original detector box, the inner OCR window in original pixel coordinates, rotation, raw recognized lines and elapsed time. The stage joins supported title lines and fills author or publisher from explicit labels. Edition and ISBN remain empty in this stage.
 

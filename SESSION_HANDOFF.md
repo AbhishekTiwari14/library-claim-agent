@@ -3,6 +3,34 @@
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
 **Status:** M2 has automated coverage. The Android voice and capture check passed on OnePlus Nord CE5. End sweep runs reconciliation, local spine OCR and the first India/INR pricing slice before making the packet available. Manual calibrated spine measurement has synthetic coverage. Whole-room evaluation is deferred.
 
+## Five-book pilot diagnosis
+
+Pilot sweep `1f7d2184-4f85-40cf-925d-fe84c3767b7f` saved 11 original 1080 × 1920 frames. `adb pull /sdcard/Download/sweep-1f7d2184-4f85-40cf-925d-fe84c3767b7f.zip data/pilot-diagnosis/original-app.zip` retrieved the original Android download. The archive passed its CRC check. All 11 frame files matched the packet's SHA-256 digests and the bytes on disk. Full ZIP SHA-256 `93b4cb8d5b03f515c91cef2135beb45826a8525b07b8efc90a125659782a0d60`. Private captures and diagnosis artifacts are under ignored `data/`.
+
+The port-8000 Uvicorn process could not resolve Tesseract. The portable install has `eng`. The Windows launcher passed its executable path to Uvicorn and OCR then ran through End sweep's actual `POST /identify` path in 906.14 ms. The retained first-frame crop gave noisy text, with no supported title, author or publisher. The original phone ZIP keeps the before state. The Windows database now has the updated OCR review for this pilot.
+
+```powershell
+.\data\ocr-tools\portable\tesseract.exe --list-langs
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgent.ps1
+Invoke-RestMethod 'http://127.0.0.1:8000/api/sweeps/1f7d2184-4f85-40cf-925d-fe84c3767b7f/identify' -Method Post
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+git diff --cached --check
+```
+
+Fresh isolated replay through `/frames`, `/analysis/{frame_id}`, `/complete`, `/reconcile`, `/identify` and `/export` reproduced all 17 stored boxes with whole-frame YOLOv10n, 640 × 640 input and confidence 0.25. Detection took 3,496.70 ms summed over 11 frames. Replay OCR took 1,973.76 ms. Before and after, the packet had one unidentified book and 16 overlap holds. The B labels below follow visible shelf order, left to right and then top to bottom for the stack. Boxes spanning multiple books were treated as group proposals. [Box matches](data/pilot-diagnosis/box-matches.json) · [Overlay](data/pilot-diagnosis/box-details.jpg) · [Replay results](data/pilot-diagnosis/replay.json)
+
+| Book | Box evidence | Inventory outcome |
+|---|---|---|
+| B01, orange CAPF upright | Nine individual proposals | One counted from frame 1, eight repeated views held |
+| B02, thin MPS-003 upright | Included in five B02+B03 proposals and a mixed region | No individual detection |
+| B03, rightmost illustrated upright | Individual box in frame 11, plus group proposals | Individual proposal held for overlap |
+| B04, light-blue upper stacked book | Shared stack proposal in frame 7 and mixed region in frame 6 | No individual detection |
+| B05, dark lower stacked book | Shared stack proposal in frame 7 and mixed region in frame 6 | No individual detection |
+
+The 16 holds consist of eight repeat B01 boxes, one individual B03 box and seven multi-book proposals. The next diagnostic is to inspect alignment for frame 11's B03 box and separately evaluate individual-book detection on group proposals.
+
+The first full test run hit a missing microphone fixture chunk and a Windows `server.log` cleanup lock. The unchanged serial rerun passed all 35 tests in 54.264 seconds. The launcher syntax and staged whitespace checks passed.
+
 ## M6 manual spine calibration
 
 After End sweep, open **Measure book spines** for a sweep with books. Select a saved frame linked to a book and mark the reference and spine corners. The operator supplies the rectangle's width and height and confirms that its face is flush with the spine. The app uses an OpenCV planar homography and averages the two corrected lengths for each dimension. SQLite persists the original frame ID and reference, rectangle dimensions, selected corners, edge endpoints and lengths, method, confidence and processing time. The JSON and HTML are included in the existing ZIP. Without usable calibration, the dimensions remain null and review is linked to the saved frame.
