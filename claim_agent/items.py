@@ -64,6 +64,8 @@ class _VisionItemTrack:
 
 def _merge_vision_item(item: Item, prop: ValidatedItemProposal) -> None:
     item.observations.append(prop.box)
+    if not item.model:
+        item.model = prop.model
     if prop.description and (
         not item.description or len(prop.description) > len(item.description)
     ):
@@ -281,6 +283,7 @@ def _reconcile_vision_items(
                 uncertainty_reason=prop.uncertainty_reason,
                 bbox_xyxy=prop.box.bbox_xyxy,
                 category_source="Gemini Vision",
+                model=prop.model,
                 status="needs_appraisal" if status == "needs_appraisal" else None,
                 observations=[prop.box],
             )

@@ -25,6 +25,7 @@ from claim_agent.vision import (
     norm_box_to_pixels,
     select_representative_frames,
     validate_frame_response,
+    vision_fallback_model,
     vision_max_concurrency,
     vision_max_frames,
     vision_model,
@@ -479,6 +480,7 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                     os.environ,
                     GOOGLE_API_KEY="test-key",
                     GEMINI_VISION_MODEL="model-a",
+                    GEMINI_VISION_FALLBACK_MODEL="",
                     GEMINI_VISION_CONCURRENCY="1",
                     GEMINI_VISION_RPM="60",
                 ),
@@ -957,6 +959,7 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
         clean_env["GOOGLE_API_KEY"] = "test-key"
         with patch.dict(os.environ, clean_env, clear=True):
             self.assertEqual(vision_model(), "gemini-3.6-flash")
+            self.assertEqual(vision_fallback_model(), "gemini-3.8-flash")
             self.assertEqual(vision_max_frames(), 6)
             self.assertEqual(vision_max_concurrency(), 1)
             self.assertEqual(vision_rpm(), 4.0)
@@ -1046,3 +1049,229 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                 )
                 self.assertEqual(call_times, [0.0, 15.0, 30.0])
                 self.assertTrue(any(d >= 13.0 for d in sleep_durations))
+
+    def test_quota_transitions_once_to_fallback_records_actual_models_and_uses_separate_rate_limits(
+        self,
+    ):
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env["GOOGLE_API_KEY"] = "test-key"
+        img1 = solid_book_image(800, 600, "FB1")
+        img2 = solid_book_image(800, 600, "FB2")
+        img3 = solid_book_image(800, 600, "FB3")
+        now = 0.0
+        calls: list[tuple[str, bytes, float]] = []
+
+        def fake_monotonic() -> float:
+            return now
+
+        def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += max(0.0, seconds)
+
+        payloads = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 100, 800, 280],
+                            "title": "Deep Work",
+                            "author": "Cal Newport",
+                            "verbatim_text": "Deep Work Cal Newport",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [
+                        {
+                            "box_2d": [550, 650, 820, 850],
+                            "category": "cup",
+                            "verbatim_text": None,
+                        }
+                    ],
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 300, 800, 480],
+                            "title": "Clean Code",
+                            "author": "Robert Martin",
+                            "verbatim_text": "Clean Code Robert Martin",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [
+                        {
+                            "box_2d": [650, 520, 860, 720],
+                            "category": "computer mouse",
+                            "verbatim_text": None,
+                        }
+                    ],
+                }
+            ),
+            img3: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 520, 800, 700],
+                            "title": "The Alchemist",
+                            "author": "Paulo Coelho",
+                            "verbatim_text": "The Alchemist Paulo Coelho",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+
+        def fake_vision(data, *, model, api_key, timeout_s):
+            nonlocal now
+            calls.append((model, data, now))
+            if model == "gemini-3.6-flash" and data == img2:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            now += 1.0
+            return payloads[data], {"total_tokens": 250}
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("claim_agent.vision.monotonic", side_effect=fake_monotonic),
+            patch("claim_agent.vision.sleep", side_effect=fake_sleep),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=fake_vision,
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            patch("claim_agent.items.project_tracks", return_value=None),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            s1 = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            b1 = "/api/sweeps/" + s1["id"]
+            self._upload(client, b1, 0, img1, [(80, 70, 224, 480)])
+            self._upload(client, b1, 1, img2, [(240, 70, 384, 480)])
+            self._upload(client, b1, 2, img3, [(416, 70, 560, 480)])
+            client.post(
+                b1 + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=10)).isoformat(),
+                    "duration_s": 10.0,
+                },
+            ).raise_for_status()
+            rec = client.post(b1 + "/reconcile").raise_for_status().json()
+            det = client.post(b1 + "/detect-items").raise_for_status().json()
+
+            self.assertEqual(
+                [(m, t) for m, _, t in calls],
+                [
+                    ("gemini-3.6-flash", 0.0),
+                    ("gemini-3.6-flash", 15.0),
+                    ("gemini-3.8-flash", 15.0),
+                    ("gemini-3.8-flash", 30.0),
+                ],
+            )
+            by_title = {b["title"]: b for b in rec["books"]}
+            self.assertEqual(
+                by_title["Deep Work"]["spine_reading"]["model"], "gemini-3.6-flash"
+            )
+            self.assertEqual(
+                by_title["Deep Work"]["observations"][0]["model"], "gemini-3.6-flash"
+            )
+            self.assertEqual(
+                by_title["Clean Code"]["spine_reading"]["model"], "gemini-3.8-flash"
+            )
+            self.assertEqual(
+                by_title["The Alchemist"]["observations"][0]["model"],
+                "gemini-3.8-flash",
+            )
+            by_cat = {it["category"]: it for it in det["items"]}
+            self.assertEqual(by_cat["cup"]["model"], "gemini-3.6-flash")
+            self.assertEqual(
+                by_cat["cup"]["observations"][0]["model"], "gemini-3.6-flash"
+            )
+            self.assertEqual(by_cat["computer mouse"]["model"], "gemini-3.8-flash")
+            self.assertTrue(
+                any("gemini-3.8-flash" in r["reason"] for r in rec["review_queue"])
+            )
+
+    def test_exhausted_primary_and_fallback_avoid_retries_and_warn_cleanly(self):
+        img1 = solid_book_image(800, 600, "EX1")
+        img2 = solid_book_image(800, 600, "EX2")
+        img3 = solid_book_image(800, 600, "EX3")
+        calls: list[tuple[str, bytes]] = []
+
+        def fake_vision(data, *, model, api_key, timeout_s):
+            calls.append((model, data))
+            if model == "gemini-3.6-flash" and data == img1:
+                return (
+                    json.dumps(
+                        {
+                            "books": [
+                                {
+                                    "box_2d": [120, 100, 800, 300],
+                                    "title": "Surviving Primary Book",
+                                    "author": None,
+                                    "verbatim_text": "Surviving Primary Book",
+                                    "status": "identified",
+                                }
+                            ],
+                            "items": [],
+                        }
+                    ),
+                    {},
+                )
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                GOOGLE_API_KEY="test-key",
+                GEMINI_VISION_MODEL="gemini-3.6-flash",
+                GEMINI_VISION_FALLBACK_MODEL="gemini-3.8-flash",
+                GEMINI_VISION_CONCURRENCY="1",
+                GEMINI_VISION_RPM="60",
+            ),
+            patch("claim_agent.vision.sleep", return_value=None),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=fake_vision,
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            s1 = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + s1["id"]
+            self._upload(client, base, 0, img1, [(80, 70, 240, 480)])
+            self._upload(client, base, 1, img2, [])
+            self._upload(client, base, 2, img3, [])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=6)).isoformat(),
+                    "duration_s": 6.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(len(rec["books"]), 1)
+            self.assertEqual(rec["books"][0]["title"], "Surviving Primary Book")
+            self.assertEqual(
+                rec["books"][0]["spine_reading"]["model"], "gemini-3.6-flash"
+            )
+            self.assertEqual(
+                calls,
+                [
+                    ("gemini-3.6-flash", img1),
+                    ("gemini-3.6-flash", img2),
+                    ("gemini-3.8-flash", img2),
+                ],
+            )
+            self.assertTrue(
+                any(
+                    "gemini-3.6-flash" in r["reason"]
+                    and "gemini-3.8-flash" in r["reason"]
+                    and "1/3 representative frames" in r["reason"]
+                    for r in rec["review_queue"]
+                )
+            )

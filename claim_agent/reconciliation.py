@@ -383,7 +383,7 @@ def _proposal_richness(
 
 def _book_from_proposal(book_id: UUID, prop: ValidatedBookProposal) -> Book:
     reading = SpineReading(
-        **prop.box.model_dump(),
+        **prop.box.model_dump(exclude={"model"}),
         read_bbox_xyxy=prop.box.bbox_xyxy,
         rotation_degrees=0,
         raw_text=prop.verbatim_text,
@@ -454,7 +454,7 @@ def _merge_proposal(book: Book, prop: ValidatedBookProposal) -> list[Review]:
         and prop_area > 1.35 * max(1, existing_area)
     ):
         book.spine_reading = SpineReading(
-            **prop.box.model_dump(),
+            **prop.box.model_dump(exclude={"model"}),
             read_bbox_xyxy=prop.box.bbox_xyxy,
             rotation_degrees=0,
             raw_text=prop.verbatim_text or existing_raw,
@@ -701,9 +701,10 @@ def _vision_book_review(book: Book, result: VisionSweepResult) -> Review | None:
             if reading and reading.uncertainty_reason
             else "Book spine or cover text was unreadable or incomplete in saved frames."
         )
+        model_label = reading.model if reading and reading.model else result.model
         return Review(
             ref_id=book.id,
-            reason=f"Unidentified physical book ({result.model}): {reason_detail}",
+            reason=f"Unidentified physical book ({model_label}): {reason_detail}",
             evidence=evidence,
         )
     missing = [

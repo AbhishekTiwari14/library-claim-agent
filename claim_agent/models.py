@@ -54,6 +54,7 @@ class Frame(BaseModel):
 class FrameBookBox(BaseModel):
     frame_ref: str
     bbox_xyxy: tuple[int, int, int, int]
+    model: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class BookExclusion(FrameBookBox):
@@ -68,7 +69,6 @@ class SpineReading(FrameBookBox):
     rotation_degrees: Literal[0, 90, 270]
     raw_text: str | None
     engine: Literal["Tesseract", "Gemini Vision"] = "Tesseract"
-    model: str | None = Field(default=None, exclude_if=lambda value: value is None)
     uncertainty_reason: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -287,6 +287,7 @@ class Item(BaseModel):
     confidence: float | None = None
     bbox_xyxy: tuple[int, int, int, int] | None = None
     category_source: Literal["YOLOv10n COCO", "Gemini Vision", "user"] | None = None
+    model: str | None = Field(default=None, exclude_if=lambda value: value is None)
     condition_note: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
