@@ -1275,3 +1275,76 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                     for r in rec["review_queue"]
                 )
             )
+
+    def test_consecutive_503_server_errors_trip_circuit_breaker_without_timeout_hang(
+        self,
+    ):
+        class Server503Error(RuntimeError):
+            code = 503
+
+        imgs = [solid_book_image(800, 600, f"F{i}") for i in range(6)]
+        calls: list[tuple[str, float]] = []
+        now = 0.0
+
+        def fake_monotonic() -> float:
+            return now
+
+        def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += max(0.0, seconds)
+
+        def fake_vision(data, *, model, api_key, timeout_s):
+            nonlocal now
+            calls.append((model, now))
+            if model == "gemini-3.6-flash":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            now += 1.0
+            raise Server503Error("503 UNAVAILABLE")
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env["GOOGLE_API_KEY"] = "test-key"
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("claim_agent.vision.monotonic", side_effect=fake_monotonic),
+            patch("claim_agent.vision.sleep", side_effect=fake_sleep),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=fake_vision,
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            s1 = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + s1["id"]
+            for idx, im in enumerate(imgs):
+                self._upload(client, base, idx, im, [LEFT])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=20)).isoformat(),
+                    "duration_s": 20.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(
+                calls,
+                [
+                    ("gemini-3.6-flash", 0.0),
+                    ("gemini-3.8-flash", 0.0),
+                    ("gemini-3.8-flash", 15.0),
+                ],
+            )
+            self.assertLess(now, 25.0)
+            self.assertEqual(len(rec["books"]), 1)
+            self.assertTrue(
+                any(
+                    "503" in r["reason"] or "Server503Error" in r["reason"]
+                    for r in rec["review_queue"]
+                )
+            )
+            summary = client.get(base + "/summary").raise_for_status().json()["summary"]
+            self.assertIn(
+                "vision recognition was partially or completely unavailable", summary
+            )

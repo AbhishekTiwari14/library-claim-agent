@@ -125,28 +125,59 @@ export class SweepVoice {
   }
 }
 
-export function speakSummary(base, onStatus) {
+export function unlockAudioContext(sampleRate = 24000) {
+  try {
+    const context = new AudioContext({ sampleRate });
+    void context.resume().catch(() => {});
+    return context;
+  } catch {
+    return null;
+  }
+}
+
+export function speakSummary(base, onStatus, preunlockedContext = null) {
   const url = new URL(base + "/summary-voice", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  let context = null;
-  let playback = null;
+  let context = preunlockedContext;
+  let playback = context ? new Playback(context) : null;
+  let gotAudio = false;
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
   socket.onmessage = async ({ data }) => {
     if (data instanceof ArrayBuffer) {
+      gotAudio = true;
       if (!context) {
-        context = new AudioContext({ sampleRate: 24000 });
-        await context.resume().catch(() => {});
+        context = unlockAudioContext(24000);
+        if (!context) {
+          onStatus?.("Spoken summary audio unavailable; written summary shown below.");
+          return;
+        }
         playback = new Playback(context);
+      }
+      if (context.state === "suspended") {
+        await context.resume().catch(() => {});
+      }
+      if (context.state !== "running") {
+        onStatus?.("Audio playback blocked by browser; tap Play spoken summary.");
+        return;
       }
       playback.play(data);
       return;
     }
     const event = JSON.parse(data);
+    if (event.type === "unavailable") {
+      onStatus?.("Spoken summary unavailable without server voice key; written summary shown below.");
+    }
     if (event.type === "error" && event.message) onStatus?.(event.message);
+    if (event.type === "done" && !gotAudio) {
+      onStatus?.("Spoken summary audio unavailable; written summary shown below.");
+    }
     if (event.type === "unavailable" || event.type === "error" || event.type === "done") {
       socket.close();
     }
   };
-  socket.onerror = () => socket.close();
+  socket.onerror = () => {
+    onStatus?.("Spoken summary connection failed; written summary shown below.");
+    socket.close();
+  };
 }

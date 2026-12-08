@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -53,6 +54,7 @@ Non-book item rules:
 PROMPT_VERSION = "v2-" + hashlib.sha256(PROMPT.encode("utf-8")).hexdigest()[:12]
 _PLACEHOLDERS = {"", "null", "none", "n/a", "na", "unknown", "unreadable", "-"}
 _CACHE_LOCK = Lock()
+_LOG = logging.getLogger(__name__)
 _CATEGORY_ALIASES = {
     "office chair": "chair",
     "mesh chair": "chair",
@@ -745,6 +747,14 @@ def _is_quota_error(exc: Exception) -> bool:
     )
 
 
+def _error_status_code(exc: Exception) -> int | None:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return code
+    resp_code = getattr(getattr(exc, "response", None), "status_code", None)
+    return resp_code if isinstance(resp_code, int) else None
+
+
 def generate_frame_vision_json(
     image_bytes: bytes, *, model: str, api_key: str, timeout_s: float
 ) -> tuple[str, dict]:
@@ -855,6 +865,8 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
     errors: list[tuple[Frame, str]] = []
     primary_exhausted_msg: str | None = None
     fallback_exhausted_msg: str | None = None
+    unavailable_reason: dict[str, str] = {}
+    consecutive_errors: dict[str, int] = {}
     fallback_used = False
     state_lock = Lock()
     reuse_legacy_books = os.environ.get(
@@ -913,6 +925,8 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                     and fallback_exhausted_msg is not None
                 ):
                     return "quota", fallback_exhausted_msg
+                if (unavail := unavailable_reason.get(target_model)) is not None:
+                    return "error", unavail
             if monotonic() >= deadline:
                 return (
                     "error",
@@ -946,6 +960,8 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                     store.save_vision_cache(
                         ckey, frame.sha256, target_model, PROMPT_VERSION, payload
                     )
+                with state_lock:
+                    consecutive_errors[target_model] = 0
                 results_by_id[frame.id] = (
                     frame,
                     data,
@@ -964,14 +980,45 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                 )
             except Exception as exc:  # noqa: BLE001 - External SDK raises provider/transport errors outside stdlib.
                 last_exc = exc
+                status_code = _error_status_code(exc)
                 if _is_quota_error(exc):
                     msg = f"Gemini Vision ({target_model}) API quota/rate limit reached (429)."
+                    _LOG.warning(
+                        "Gemini Vision quota exhausted (%s, %s, status=%s)",
+                        target_model,
+                        type(exc).__name__,
+                        status_code,
+                    )
                     with state_lock:
                         if target_model == model_name:
                             primary_exhausted_msg = msg
                         else:
                             fallback_exhausted_msg = msg
                     return "quota", msg
+                _LOG.warning(
+                    "Gemini Vision request failed (%s, %s, status=%s)",
+                    target_model,
+                    type(exc).__name__,
+                    status_code,
+                )
+                with state_lock:
+                    consecutive_errors[target_model] = (
+                        consecutive_errors.get(target_model, 0) + 1
+                    )
+                    err_count = consecutive_errors[target_model]
+                    if status_code in {401, 403, 404}:
+                        unavail_msg = f"Gemini Vision ({target_model}) unavailable (HTTP {status_code})."
+                        unavailable_reason[target_model] = unavail_msg
+                        return "error", unavail_msg
+                    if err_count >= 2:
+                        unavail_msg = f"Gemini Vision ({target_model}) unavailable after consecutive errors ({type(exc).__name__})."
+                        unavailable_reason[target_model] = unavail_msg
+                        return "error", unavail_msg
+                if status_code is not None and 400 <= status_code < 500:
+                    return (
+                        "error",
+                        f"Gemini Vision ({target_model}) request failed: {type(exc).__name__} (HTTP {status_code}).",
+                    )
         return (
             "error",
             f"Gemini Vision ({target_model}) request failed: {type(last_exc).__name__}."

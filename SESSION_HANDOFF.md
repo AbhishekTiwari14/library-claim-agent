@@ -1,7 +1,17 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Gemini multimodal vision (`gemini-3.6-flash` primary with configurable bounded fallback to `gemini-3.8-flash`, `GEMINI_VISION_RPM=4.0` / `>= 15 s` spacing) is integrated as the primary book and non-book recognition engine (`claim_agent/vision.py`, `reconciliation.py`, `items.py`, `ocr.py`), with per-observation `model` provenance on `FrameBookBox`, `SpineReading`, and `Item`, YOLOv10n retained for live capture guidance and explicit fallback, `cb676c51` book deduplication verified (`13` exported lines, `13/13` physical books, `0` duplicates/misses/FPs, `11/13` legible titles), and bounded concurrent pricing verified (`15.83 s` on `cb676c51`). Full `unittest` suite passes (`76` tests in `121.749 s`), along with Ruff (`36` files) and mypy (`0` issues in `36` source files).
+**Status:** Physical rehearsal recovery verified: Vision `503`/`4xx` circuit breaker + `210 s` browser reconcile budget (`claim_agent/vision.py`, `reconciliation.py`, `sweep.js`), Live `send_client_content(..., turn_complete=False)` visual snapshots + quality telemetry and `SpeechConfig(language_code="en-US")` English-only guidance (`claim_agent/voice.py`), and synchronous Android `AudioContext(24000)` unlock + `#play-summary` + spoken failure notice (`claim_agent/static/voice.js`, `sweep.js`, `index.html`, `packet.py`). Full `unittest` suite passes (`78` tests in `123.314 s`), along with Ruff (`36` files), mypy (`0` issues in `36` source files), and JS syntax checks.
+
+## Physical sweep 68b3e4c8 recovery (`D-022`)
+
+1. **P0 — Reconciliation failure root cause & fix (`claim_agent/vision.py`, `reconciliation.py`, `static/sweep.js`):**
+   - Inspected `68b3e4c8-0fe4-4ef6-83f4-0e3ddd9ed926` (`34` saved frames preserved intact): `gemini-3.6-flash` hit `429` on Frame 1, transitioned to `gemini-3.8-flash`, and `gemini-3.8-flash` returned HTTP `503 ServerError` on Frames 1–3 (`15 s`-spaced retries) and `ClientError` on Frame 4, consuming the `110 s` deadline before running 34-frame SIFT/ORB fallback (~`15–20 s`). Both `End sweep` and `Retry reconciliation` aborted at `sweep.js` `120 s` client timeout.
+   - Added a consecutive-error / `4xx` circuit breaker (`consecutive_errors >= 2` or `401/403/404` trips immediate fallback), logged provider HTTP status codes, added a per-`sweep_id` lock in `reconcile_sweep`, and increased `sweep.js` `/reconcile` fetch timeout to `210 s`.
+2. **P0 — Live visual awareness (`claim_agent/voice.py`):**
+   - Verified `gemini-3.8-live` ignored `send_realtime_input(video=...)` / `media=...` (`"No image"`), whereas `send_client_content(turns=..., turn_complete=False)` with a downscaled JPEG (`<= 768 px`) + local telemetry delivered visual context silently without unrequested speech. Updated `VoiceGuide.update_view` (throttled `>= 3.5 s` under `send_lock`) and removed `"You receive audio only"`.
+3. **P0 — Final spoken summary & P1 — English-only speech (`claim_agent/static/voice.js`, `sweep.js`, `index.html`, `packet.py`, `voice.py`):**
+   - Unlocked `AudioContext(24000)` synchronously in `End sweep` / `Play spoken summary` tap gestures, kept `#final-summary` text and `#play-summary` visible when audio is blocked/unavailable, surfaced partial/fallback notes in `final_summary(packet)`, spoke explicit error notices on failure, and configured `SpeechConfig(language_code="en-US")` + explicit English-only prompts.
 
 ## 4.0 RPM pacing and bounded fallback model (`gemini-3.8-flash`)
 

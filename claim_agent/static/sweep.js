@@ -1,4 +1,4 @@
-import { SweepVoice, speakSummary } from "./voice.js";
+import { SweepVoice, speakSummary, unlockAudioContext } from "./voice.js";
 
 const byId = id => document.getElementById(id);
 const preview = byId("preview");
@@ -234,7 +234,7 @@ byId("controls").addEventListener("submit", async event => {
   byId("frames").replaceChildren();
   byId("analysis-result").replaceChildren();
   byId("item-pricing").replaceChildren();
-  byId("final-summary").hidden = true;
+  byId("final-summary").hidden = byId("play-summary").hidden = true;
   status("final-summary", "");
   status("analysis-status", "");
   status("recapture-status", "");
@@ -285,6 +285,7 @@ byId("retry").onclick = () => capture(current);
 byId("end").onclick = async () => {
   const session = current;
   if (!session?.base) return;
+  const summaryContext = unlockAudioContext(24000);
   session.end ??= { ended_at: new Date().toISOString(), duration_s: (performance.now() - session.started) / 1000 };
   byId("end").disabled = byId("retry").hidden = true;
   stopMedia(session);
@@ -302,7 +303,7 @@ byId("end").onclick = async () => {
     for (const frame of packet.frames) {
       if (!session.analyzed.has(frame.id)) await analyzeSavedFrame(session, frame);
     }
-    const inventory = await request(session.base + "/reconcile", { method: "POST" }, 120000);
+    const inventory = await request(session.base + "/reconcile", { method: "POST" }, 210000);
     status("capture", "Reading saved book spines…");
     let finishMessage = "Sweep ended.";
     try {
@@ -343,23 +344,47 @@ byId("end").onclick = async () => {
     byId("end").hidden = true;
     byId("start").hidden = false;
     lockSettings(false);
-    void showFinalSummary(session.base);
+    void showFinalSummary(session.base, summaryContext);
     current = null;
   } catch (error) {
     const problem = session.completed ? "Reconciliation incomplete." : "Sweep end unconfirmed.";
+    const failureSummary = `Sweep processing failed: ${problem} ${error.message}`;
     status("capture", "Camera stopped. " + problem + " " + error.message);
+    status("final-summary", failureSummary);
+    byId("final-summary").hidden = false;
+    speakTextFallback(failureSummary);
     byId("end").textContent = session.completed ? "Retry reconciliation" : "Retry end sweep";
     byId("end").disabled = false;
   }
 };
-async function showFinalSummary(base) {
+function speakTextFallback(text) {
+  try {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = "en-US";
+      window.speechSynthesis.speak(utterance);
+    }
+  } catch {
+    // Keep written summary status visible when speech synthesis is unavailable.
+  }
+}
+async function showFinalSummary(base, summaryContext = null) {
+  const playButton = byId("play-summary");
+  playButton.onclick = () => {
+    speakSummary(base, text => status("voice-status", text), unlockAudioContext(24000));
+  };
   try {
     const { summary } = await request(base + "/summary");
     status("final-summary", summary);
     byId("final-summary").hidden = false;
-    speakSummary(base, text => status("voice-status", text));
-  } catch {
-    // Keep the claim packet links usable even if summary rendering is unavailable.
+    playButton.hidden = false;
+    speakSummary(base, text => status("voice-status", text), summaryContext);
+  } catch (error) {
+    const fallbackText = `Sweep ended, but final summary could not be loaded: ${error.message}`;
+    status("final-summary", fallbackText);
+    byId("final-summary").hidden = false;
+    speakTextFallback(fallbackText);
   }
 }
 

@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
+from threading import Lock
 from uuid import UUID, uuid5
 
 import numpy as np
@@ -1158,7 +1159,25 @@ def _reconcile_vision_sweep(
     )
 
 
+_RECONCILE_LOCKS: dict[UUID, Lock] = {}
+_RECONCILE_LOCKS_GUARD = Lock()
+
+
+def _sweep_lock(sweep_id: UUID) -> Lock:
+    with _RECONCILE_LOCKS_GUARD:
+        lock = _RECONCILE_LOCKS.get(sweep_id)
+        if lock is None:
+            lock = Lock()
+            _RECONCILE_LOCKS[sweep_id] = lock
+        return lock
+
+
 def reconcile_sweep(store: Storage, sweep_id: UUID) -> Reconciliation:
+    with _sweep_lock(sweep_id):
+        return _reconcile_sweep_locked(store, sweep_id)
+
+
+def _reconcile_sweep_locked(store: Storage, sweep_id: UUID) -> Reconciliation:
     inputs = store.reconciliation_inputs(sweep_id)
     if isinstance(inputs, Reconciliation):
         return inputs

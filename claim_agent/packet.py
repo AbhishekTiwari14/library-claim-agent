@@ -324,4 +324,13 @@ def final_summary(packet: Packet) -> str:
     else:
         parts.append("Shelf run and shelved wall area are currently unmeasured.")
     parts.append(f"Review queue items: {len(packet.review_queue)}.")
+    if any(
+        "fallback" in r.reason.casefold()
+        or "partial" in r.reason.casefold()
+        or "429" in r.reason
+        for r in packet.review_queue
+    ):
+        parts.append(
+            "Note: vision recognition was partially or completely unavailable, so review queue items need inspection."
+        )
     return " ".join(parts)

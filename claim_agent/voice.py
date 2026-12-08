@@ -4,17 +4,20 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from io import BytesIO
+from statistics import median
 from time import monotonic
 from uuid import UUID
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import live, types
+from PIL import Image
 from websockets.exceptions import InvalidMessage, InvalidStatus
 
 from .corrections import CLARIFY, parse_utterance, target_book
 from .live_diagnostics import parser_diagnostic
-from .models import BookExclusion, FrameBookBox
+from .models import BookExclusion, Frame, FrameBookBox
 from .packet import final_summary
 from .reconciliation import live_excluded_boxes
 from .storage import Storage
@@ -22,6 +25,7 @@ from .storage import Storage
 
 @asynccontextmanager
 async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
+    language_code = (os.environ.get("GEMINI_LIVE_LANGUAGE") or "en-US").strip()
     config = types.LiveConnectConfig(
         # python-genai #3426: the SDK appends /ws/ to this base URL.
         http_options=types.HttpOptions(
@@ -29,13 +33,20 @@ async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
             base_url="https://generativelanguage.googleapis.com",
         ),
         response_modalities=[types.Modality.AUDIO],
+        speech_config=types.SpeechConfig(language_code=language_code),
         input_audio_transcription=types.AudioTranscriptionConfig(),
         system_instruction=(
+            "Always speak and respond exclusively in English unless the user explicitly asks to switch languages. "
+            "Never switch to Spanish or any other language on background noise or unclear speech. "
             "You guide a spoken home library sweep. Answer the speaker's actual question briefly. "
-            "You receive audio only. Do not claim to see, identify or value anything. "
+            "You receive microphone audio plus silent periodic camera frame snapshots and local frame quality and provisional book-box telemetry. "
+            "When asked whether the camera is zoomed in enough, sharp enough, or showing books clearly, "
+            "answer directly and honestly from the most recent camera frame and telemetry (mention blur, distance, small spine pixel size, or glare if visible). "
+            "Never invent unreadable titles, guess ISBNs or prices, or claim books are identified unless clearly readable in the image; "
+            "post-sweep reconciliation confirms final titles and values. "
             "Guide the user to pan slowly across shelves, walls and floor in one pass. "
             "Only the application can change inventory. Leave spoken exclude, confirm exclusion, and cancel exclusion commands to the application. "
-            "When the application sends a message to speak, read it exactly once without commentary."
+            "When the application sends a message to speak, read it verbatim once in English without commentary."
         ),
         realtime_input_config=types.RealtimeInputConfig(
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
@@ -83,6 +94,8 @@ class VoiceGuide:
         self.pending: tuple[UUID, FrameBookBox, float] | None = None
         self.excluded: list[FrameBookBox] = []
         self.last_recapture = -60.0
+        self.last_visual_at = -60.0
+        self.send_lock = asyncio.Lock()
 
     async def prompt(
         self,
@@ -98,9 +111,10 @@ class VoiceGuide:
             if exclusion
             else event
         )
-        await self.session.send_realtime_input(
-            text=f"Application message to speak exactly once: {spoken or message}"
-        )
+        async with self.send_lock:
+            await self.session.send_realtime_input(
+                text=f"Application message to speak verbatim once in English: {spoken or message}"
+            )
 
     def saved_view(self, frame_id: UUID) -> dict | None:
         with self.store.connection() as db:
@@ -110,6 +124,49 @@ class VoiceGuide:
                 self.store, self.sweep_id, analysis
             )
         return analysis
+
+    def _visual_jpeg(self, view: dict) -> bytes | None:
+        raw_frame = view.get("frame")
+        if not raw_frame:
+            return None
+        try:
+            frame = Frame.model_validate(raw_frame)
+            raw = self.store.evidence_bytes(self.sweep_id, frame)
+            with Image.open(BytesIO(raw)) as img:
+                rgb = img.convert("RGB")
+                rgb.thumbnail((768, 768))
+                out = BytesIO()
+                rgb.save(out, format="JPEG", quality=78)
+                return out.getvalue()
+        except Exception:  # noqa: BLE001 - Corrupt or unavailable evidence must not disrupt live voice.
+            return None
+
+    @staticmethod
+    def _frame_context_text(view: dict) -> str:
+        frame = view.get("frame") or {}
+        quality = view.get("quality") or {}
+        excluded = {tuple(box) for box in view.get("excluded_books") or []}
+        active_boxes = [
+            book.get("bbox_xyxy")
+            for book in view.get("books") or []
+            if book.get("bbox_xyxy") and tuple(book["bbox_xyxy"]) not in excluded
+        ]
+        widths = [max(0, b[2] - b[0]) for b in active_boxes]
+        heights = [max(0, b[3] - b[1]) for b in active_boxes]
+        size_note = (
+            f", median provisional box {int(median(widths))}x{int(median(heights))} px"
+            if widths
+            else ""
+        )
+        blurred = bool(quality.get("blurred"))
+        sharpness = float(quality.get("sharpness") or 0.0)
+        brightness = float(quality.get("brightness") or 0.0)
+        return (
+            "Silent live camera frame update (do not speak unprompted until the user asks): "
+            f"frame={frame.get('frame_ref')}, size={frame.get('width_px')}x{frame.get('height_px')}, "
+            f"blurred={blurred}, sharpness={sharpness:.1f}, brightness={brightness:.1f}, "
+            f"provisional_books={len(active_boxes)}{size_note}."
+        )
 
     async def update_view(self, text: str) -> None:
         if len(text) > 512:
@@ -122,6 +179,22 @@ class VoiceGuide:
         except (ValueError, TypeError, KeyError, AttributeError):
             return
         self.view = await asyncio.to_thread(self.saved_view, frame_id)
+        if (
+            self.view is not None
+            and hasattr(self.session, "send_client_content")
+            and monotonic() - self.last_visual_at >= 3.5
+        ):
+            jpeg = await asyncio.to_thread(self._visual_jpeg, self.view)
+            parts: list[types.Part] = []
+            if jpeg:
+                parts.append(types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"))
+            parts.append(types.Part.from_text(text=self._frame_context_text(self.view)))
+            self.last_visual_at = monotonic()
+            async with self.send_lock:
+                await self.session.send_client_content(
+                    turns=types.Content(role="user", parts=parts),
+                    turn_complete=False,
+                )
         if (
             self.view
             and self.view.get("quality", {}).get("blurred")
@@ -197,9 +270,10 @@ async def send_microphone(
         pcm = message.get("bytes")
         if not pcm or len(pcm) % 2 or len(pcm) > 32_000:
             raise ValueError("Invalid PCM chunk")
-        await session.send_realtime_input(
-            audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000")
-        )
+        async with guide.send_lock:
+            await session.send_realtime_input(
+                audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000")
+            )
 
 
 async def receive_voice(
@@ -270,7 +344,7 @@ async def voice_connection(socket: WebSocket, store: Storage, sweep_id: UUID) ->
             await session.send_realtime_input(
                 text=(
                     f"The user just started a sweep in {sweep['country']} using {sweep['currency']}. "
-                    "Greet them now and give a short instruction for the sweep."
+                    "Greet them in English now and give a short English instruction for the sweep."
                 )
             )
             await socket.send_json({"type": "ready"})
@@ -339,7 +413,10 @@ async def summary_voice_connection(
         async with open_session(key) as session:
             await socket.send_json({"type": "ready", "summary": summary})
             await session.send_realtime_input(
-                text=f"Application message to speak exactly once: {summary}"
+                text=(
+                    "Read the following English claim summary verbatim once in English "
+                    f"without commentary or translation: {summary}"
+                )
             )
             async for message in session.receive():
                 content = message.server_content

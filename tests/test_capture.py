@@ -305,3 +305,103 @@ class CaptureApiTest(unittest.TestCase):
             self.assertEqual(ws.receive_bytes(), b"hi")
             self.assertEqual(ws.receive_json()["type"], "done")
         self.assertIn(summary, session.inputs[0])
+
+    def test_live_voice_visual_context_and_english_language_config(self):
+        captured: dict = {}
+
+        class FakeClientCtx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            @property
+            def aio(self):
+                return self
+
+            @property
+            def live(self):
+                return self
+
+            def connect(self, *, model, config):
+                captured["model"] = model
+                captured["config"] = config
+
+                class _Conn:
+                    async def __aenter__(self):
+                        return SimulatedSession()
+
+                    async def __aexit__(self, *args):
+                        return False
+
+                return _Conn()
+
+        async def check_open():
+            from claim_agent.voice import open_session
+
+            with patch("claim_agent.voice.genai.Client", return_value=FakeClientCtx()):
+                async with open_session("fixture-key"):
+                    pass
+
+        asyncio.run(check_open())
+        cfg = captured["config"]
+        self.assertEqual(cfg.speech_config.language_code, "en-US")
+        self.assertIn("exclusively in English", cfg.system_instruction)
+        self.assertIn("camera frame", cfg.system_instruction)
+
+        class VisualSession(SimulatedSession):
+            def __init__(self):
+                super().__init__()
+                self.client_turns = []
+
+            async def send_client_content(self, *, turns, turn_complete=True):
+                self.client_turns.append((turns, turn_complete))
+
+        visual_session = VisualSession()
+
+        @asynccontextmanager
+        async def connect_visual(key):
+            yield visual_session
+
+        frame = self.client.post(
+            self.base + "/frames",
+            data={"captured_at": CAPTURED},
+            files={"image": ("fixture.png", fixture_image(), "image/png")},
+        ).json()
+        with patch(
+            "claim_agent.detection.detect_frame",
+            return_value=(
+                [
+                    {
+                        "bbox_xyxy": (20, 20, 80, 120),
+                        "confidence": 0.9,
+                        "status": "unidentified",
+                    }
+                ],
+                [],
+            ),
+        ):
+            self.client.post(self.base + "/analysis/" + frame["id"]).raise_for_status()
+
+        with (
+            patch.dict(os.environ, GOOGLE_API_KEY="fixture-key"),
+            patch("claim_agent.voice.open_session", connect_visual),
+            self.client.websocket_connect(
+                self.base + "/voice", headers=self.headers
+            ) as ws,
+        ):
+            self.assertEqual(ws.receive_json()["type"], "available")
+            ws.send_text("start")
+            self.assertEqual(ws.receive_json()["type"], "ready")
+            self.assertEqual(ws.receive_bytes(), b"hi")
+            ws.send_json({"type": "view", "frame_id": frame["id"], "recapture": False})
+            ws.send_bytes(b"\x12\x34")
+            self.assertEqual(ws.receive_json()["type"], "interrupted")
+            self.assertEqual(ws.receive_bytes(), b"ok")
+
+        self.assertEqual(len(visual_session.client_turns), 1)
+        turns, turn_complete = visual_session.client_turns[0]
+        self.assertFalse(turn_complete)
+        self.assertEqual(turns.parts[0].inline_data.mime_type, "image/jpeg")
+        self.assertIn("provisional_books=1", turns.parts[1].text)
