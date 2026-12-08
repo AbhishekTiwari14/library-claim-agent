@@ -249,14 +249,39 @@ function statusBadge(statusValue) {
   return span;
 }
 
-function renderReport(base, packet) {
+function incompleteReasons(packet) {
+  const markers = ["fallback", "partial", "429", "503", "504", "readtimeout", "timeout", "unavailable"];
+  return (packet.review_queue || []).filter(row => {
+    const text = (row.reason || "").toLowerCase();
+    return markers.some(token => text.includes(token));
+  });
+}
+
+function renderReport(base, packet, extraWarnings = []) {
   const { sweep, totals, room } = packet;
   const currency = sweep.currency;
   const frameWord = packet.frames.length === 1 ? "frame" : "frames";
   status("report-meta", `Sweep ${sweep.id.slice(0, 8)} · ${sweep.country} / ${currency} · ${packet.frames.length} evidence ${frameWord}`);
 
+  const visionFailures = incompleteReasons(packet);
+  const isIncomplete = visionFailures.length > 0 || extraWarnings.length > 0;
+  const incompleteBanner = byId("report-incomplete-banner");
+  if (incompleteBanner) {
+    if (isIncomplete) {
+      const detail = visionFailures[0]?.reason || extraWarnings[0] || "";
+      incompleteBanner.textContent = `Incomplete assessment: automated recognition or pricing was partial or unavailable. ${detail}`.trim();
+      incompleteBanner.hidden = false;
+    } else {
+      incompleteBanner.textContent = "";
+      incompleteBanner.hidden = true;
+    }
+  }
+
   const badge = byId("status-badge");
-  if (packet.review_queue.length > 0 || totals.excluded_from_totals > 0) {
+  if (isIncomplete) {
+    badge.className = "badge badge-err";
+    badge.textContent = "Incomplete assessment";
+  } else if (packet.review_queue.length > 0 || totals.excluded_from_totals > 0) {
     badge.className = "badge badge-warn";
     badge.textContent = "Review required";
   } else {
@@ -610,6 +635,10 @@ function resetCaptureUI() {
   byId("item-pricing").replaceChildren();
   byId("item-pricing").hidden = true;
   byId("final-summary").hidden = byId("play-summary").hidden = byId("new-sweep").hidden = true;
+  if (byId("report-incomplete-banner")) {
+    byId("report-incomplete-banner").textContent = "";
+    byId("report-incomplete-banner").hidden = true;
+  }
   status("final-summary", "");
   status("report-voice-status", "");
   status("analysis-status", "");
@@ -731,12 +760,14 @@ async function runEndPipeline() {
     setStageState("identify", "active");
     status("capture", "Reading saved book spines…");
     let finishMessage = "Sweep ended.";
+    const stageWarnings = [];
     try {
       await request(session.base + "/identify", { method: "POST" }, 90000);
       setStageState("identify", "done");
     } catch {
       finishMessage = "Sweep ended. Spine reading unavailable.";
       setStageState("identify", "warn");
+      stageWarnings.push("Spine identification was unavailable.");
       addProcessingWarning("Spine identification was unavailable; review queue contains fallback entries.");
     }
 
@@ -748,6 +779,7 @@ async function runEndPipeline() {
       } catch {
         finishMessage = "Sweep ended. Book pricing unavailable.";
         setStageState("price", "warn");
+        stageWarnings.push("Book price lookup was unavailable.");
         addProcessingWarning("Book price lookup was unavailable.");
       }
     }
@@ -757,6 +789,7 @@ async function runEndPipeline() {
     } catch {
       finishMessage += " Non-book detection unavailable.";
       setStageState("price", "warn");
+      stageWarnings.push("Non-book detection was unavailable.");
     }
     try {
       await request(session.base + "/price-items", { method: "POST" }, 25000);
@@ -775,10 +808,14 @@ async function runEndPipeline() {
       byId("measure-shelving").hidden = !finalPacket.frames.length;
       byId("packet").hidden = byId("export").hidden = false;
       byId("new-sweep").hidden = false;
-      renderReport(session.base, finalPacket);
+      renderReport(session.base, finalPacket, stageWarnings);
+      if (finishMessage === "Sweep ended." && incompleteReasons(finalPacket).length > 0) {
+        finishMessage = "Sweep ended with incomplete recognition. Review required.";
+      }
       setStageState("packet", "done");
     } catch {
       finishMessage += " Non-book valuation unavailable.";
+      stageWarnings.push("Non-book valuation was unavailable.");
       const fallbackPacket = await request(session.base + "/packet");
       showItemPricing(session.base, fallbackPacket);
       byId("packet").href = session.base + "/packet";
@@ -791,7 +828,10 @@ async function runEndPipeline() {
       byId("measure-shelving").hidden = !fallbackPacket.frames.length;
       byId("packet").hidden = byId("export").hidden = false;
       byId("new-sweep").hidden = false;
-      renderReport(session.base, fallbackPacket);
+      renderReport(session.base, fallbackPacket, stageWarnings);
+      if (finishMessage === "Sweep ended." && incompleteReasons(fallbackPacket).length > 0) {
+        finishMessage = "Sweep ended with incomplete recognition. Review required.";
+      }
       setStageState("packet", "warn");
     }
 

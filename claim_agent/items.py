@@ -331,8 +331,12 @@ def detect_sweep_items(
     if (existing := store.item_tracking(sweep_id)) is not None:
         return existing
     if vision_enabled():
+        with store.connection() as db:
+            already_reconciled = store.reconciliation(db, sweep_id) is not None
         try:
-            vision_result = analyze_sweep_with_vision(store, sweep_id)
+            vision_result = analyze_sweep_with_vision(
+                store, sweep_id, cache_only=already_reconciled
+            )
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise

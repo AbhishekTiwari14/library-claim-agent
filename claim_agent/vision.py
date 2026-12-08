@@ -27,12 +27,12 @@ from .pricing import EXCEPTIONAL
 from .storage import Storage
 
 DEFAULT_VISION_MODEL = "gemini-3.6-flash"
-DEFAULT_VISION_FALLBACK_MODEL = "gemini-3.8-flash"
+DEFAULT_VISION_FALLBACK_MODEL = "gemini-3.5-flash"
 DEFAULT_MAX_FRAMES = 6
 DEFAULT_CONCURRENCY = 1
 DEFAULT_RPM = 4.0
-DEFAULT_REQUEST_TIMEOUT_S = 35.0
-DEFAULT_DEADLINE_S = 110.0
+DEFAULT_REQUEST_TIMEOUT_S = 50.0
+DEFAULT_DEADLINE_S = 160.0
 
 PROMPT = """Inventory every visible physical book (upright, tilted, or horizontally stacked) AND every distinct portable or furniture non-book household/library item in this image.
 Book rules:
@@ -301,7 +301,7 @@ def vision_rpm() -> float:
 
 def vision_request_timeout_s() -> float:
     return _bounded_float(
-        "GEMINI_VISION_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S, 2.0, 90.0
+        "GEMINI_VISION_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S, 2.0, 120.0
     )
 
 
@@ -755,6 +755,17 @@ def _error_status_code(exc: Exception) -> int | None:
     return resp_code if isinstance(resp_code, int) else None
 
 
+def _thinking_config(model: str, types_mod: object) -> object | None:
+    norm = model.casefold()
+    if "3.5" in norm or "2.5" in norm:
+        return types_mod.ThinkingConfig(thinking_budget=0)  # type: ignore[attr-defined]
+    if "3.6" in norm or "3.7" in norm:
+        return types_mod.ThinkingConfig(thinking_level=types_mod.ThinkingLevel.MINIMAL)  # type: ignore[attr-defined]
+    if "3.8" in norm:
+        return types_mod.ThinkingConfig(thinking_level=types_mod.ThinkingLevel.LOW)  # type: ignore[attr-defined]
+    return None
+
+
 def generate_frame_vision_json(
     image_bytes: bytes, *, model: str, api_key: str, timeout_s: float
 ) -> tuple[str, dict]:
@@ -776,14 +787,18 @@ def generate_frame_vision_json(
             types.Part.from_text(text=PROMPT),
         ],
     )
+    thinking = _thinking_config(model, types)
+    config_kwargs: dict[str, object] = {
+        "response_mime_type": "application/json",
+        "response_schema": FrameBooksOut,
+        "temperature": 0.0,
+    }
+    if thinking is not None:
+        config_kwargs["thinking_config"] = thinking
     response = client.models.generate_content(
         model=model,
         contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=FrameBooksOut,
-            temperature=0.0,
-        ),
+        config=types.GenerateContentConfig(**config_kwargs),  # type: ignore[arg-type]
     )
     raw_text = getattr(response, "text", None)
     if not raw_text:
@@ -797,7 +812,9 @@ def generate_frame_vision_json(
     return raw_text, usage_info
 
 
-def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResult:
+def analyze_sweep_with_vision(
+    store: Storage, sweep_id: UUID, *, cache_only: bool = False
+) -> VisionSweepResult:
     """Run cached, rate-limited Gemini Vision over representative frames of a sweep."""
     started = perf_counter()
     model_name = vision_model()
@@ -1037,6 +1054,7 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
 
         with state_lock:
             primary_exhausted = primary_exhausted_msg
+            primary_unavail = unavailable_reason.get(model_name)
         if fallback_model:
             fallback_ckey = cache_key(frame.sha256, fallback_model)
             with _CACHE_LOCK:
@@ -1049,30 +1067,37 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
         if reuse_legacy_books and _fallback_legacy(
             frame,
             data,
-            model_name if primary_exhausted is None else None,
-            fallback_model if primary_exhausted is not None else None,
+            model_name
+            if (primary_exhausted is None and primary_unavail is None)
+            else None,
+            fallback_model
+            if (primary_exhausted is not None or primary_unavail is not None)
+            else None,
         ):
             return
 
-        primary_err: str | None = None
-        if primary_exhausted is None:
+        if cache_only:
+            return
+
+        primary_err: str | None = primary_exhausted or primary_unavail
+        if primary_err is None:
             outcome, outcome_msg = _call_model(frame, data, model_name, primary_ckey)
             if outcome == "ok":
                 return
-            if outcome == "error":
+            with state_lock:
+                primary_unavail = unavailable_reason.get(model_name)
+            if outcome == "error" and primary_unavail is None:
                 if not _fallback_legacy(frame, data, model_name):
                     errors.append(
                         (frame, outcome_msg or "Gemini Vision request failed.")
                     )
                 return
-            primary_err = outcome_msg
-        else:
-            primary_err = primary_exhausted
+            primary_err = outcome_msg or primary_unavail
 
         if not fallback_model:
             if not _fallback_legacy(frame, data, model_name):
                 errors.append(
-                    (frame, primary_err or "Stopped after Gemini API quota/rate limit.")
+                    (frame, primary_err or "Stopped after Gemini Vision failure.")
                 )
             return
 
@@ -1085,13 +1110,13 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
             return
 
         with state_lock:
-            fb_exhausted = fallback_exhausted_msg
-        if fb_exhausted is not None:
+            fb_stop = fallback_exhausted_msg or unavailable_reason.get(fallback_model)
+        if fb_stop is not None:
             if not _fallback_legacy(frame, data, fallback_model, model_name):
                 errors.append(
                     (
                         frame,
-                        f"Stopped after primary ({model_name}) and fallback ({fallback_model}) hit Gemini API quota/rate limit (429).",
+                        f"Stopped after primary ({model_name}) and fallback ({fallback_model}) failed: {fb_stop}",
                     )
                 )
             return
@@ -1105,7 +1130,7 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
             errors.append(
                 (
                     frame,
-                    f"Primary ({model_name}) hit quota (429) and fallback ({fallback_model}) failed: {fb_msg}",
+                    f"Primary ({model_name}) failed ({primary_err}) and fallback ({fallback_model}) failed: {fb_msg}",
                 )
             )
 
@@ -1161,6 +1186,19 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
         if fallback_model and (fallback_used or fallback_model in models_used)
         else None
     )
+    if cache_only and succeeded == 0:
+        return VisionSweepResult(
+            mode="fallback",
+            model=model_name,
+            frames_total=total_frames,
+            frames_selected=len(selected),
+            frames_succeeded=0,
+            frames_cached=0,
+            frames_failed=0,
+            quota_limited=False,
+            fallback_reason=None,
+            processing_ms=round((perf_counter() - started) * 1000, 2),
+        )
     if succeeded == 0:
         fallback_msg = (
             errors[0][1]
@@ -1189,16 +1227,21 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
         else "vision"
     )
     summary_warning: str | None = None
+    primary_cause = (
+        primary_exhausted_msg
+        or unavailable_reason.get(model_name)
+        or "quota or request failures"
+    )
     if failed > 0:
         summary_warning = f"Processed {succeeded}/{len(selected)} representative frames; {failed} failed or skipped."
         if used_fb_model:
             summary_warning += (
-                f" Primary model {model_name} hit quota/rate limit (429); "
+                f" Primary model {model_name} failed ({primary_cause}); "
                 f"fallback model {used_fb_model} also failed or stopped."
             )
     elif used_fb_model:
         summary_warning = (
-            f"Primary Gemini Vision model {model_name} hit quota/rate limit (429); "
+            f"Primary Gemini Vision model {model_name} failed ({primary_cause}); "
             f"transitioned once to fallback model {used_fb_model} "
             f"({succeeded}/{len(selected)} representative frames processed)."
         )
