@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from decimal import InvalidOperation
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from threading import Lock
 from time import perf_counter
 from uuid import UUID
 
 from fastapi import HTTPException
 
-from .india_sources import Offer, new_offers, used_offers
+from .india_sources import Offer, authors_compatible, new_offers, used_offers
 from .models import Book, Price, Review, Valuation
 from .storage import Storage
 
 DEFAULT_PRICING_DEADLINE_S = 90.0
 DEFAULT_PRICING_PER_ITEM_TIMEOUT_S = 20.0
 DEFAULT_PRICING_CONCURRENCY = 3
+DEFAULT_OFFER_CACHE_TTL_S = 86_400.0
 
 PAPERS = re.compile(
     r"\bpapers?\s*[-:]?\s*(?:1|i|l)\s*(?:&|and)\s*(?:paper\s*[-:]?\s*)?(?:2|ii|ll)\b",
@@ -45,6 +49,12 @@ def same_title(captured: str, listing: str) -> bool:
 
 def matches_book(book: Book, offer: Offer) -> bool:
     if not book.title or not same_title(book.title, offer.title):
+        return False
+    if (
+        book.author
+        and offer.author
+        and not authors_compatible(book.author, offer.author)
+    ):
         return False
     if book.isbn and re.sub(r"[^0-9Xx]", "", book.isbn) != offer.isbn:
         return False
@@ -147,6 +157,112 @@ def _pricing_concurrency() -> int:
         return DEFAULT_PRICING_CONCURRENCY
 
 
+def _offer_cache_ttl_s() -> float:
+    raw = os.environ.get("PRICING_OFFER_CACHE_TTL_S", "").strip()
+    if not raw:
+        return DEFAULT_OFFER_CACHE_TTL_S
+    try:
+        val = float(raw)
+        return max(0.0, val) if math.isfinite(val) else DEFAULT_OFFER_CACHE_TTL_S
+    except ValueError:
+        return DEFAULT_OFFER_CACHE_TTL_S
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    target = getattr(fn, "side_effect", None) if hasattr(fn, "side_effect") else fn
+    if target is None or not callable(target):
+        return False
+    try:
+        params = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+
+
+def _offer_cache_key(parts: tuple) -> str:
+    joined = "|".join("" if p is None else str(p) for p in parts)
+    return "offer:v1:" + hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _serialize_offer(offer: Offer, *, market: str, currency: str) -> dict:
+    return {
+        "title": offer.title,
+        "binding": offer.binding,
+        "language": offer.language,
+        "isbn": offer.isbn,
+        "publisher": offer.publisher,
+        "author": offer.author,
+        "amount": str(offer.amount),
+        "condition": offer.condition,
+        "seller": offer.seller,
+        "market": market,
+        "currency": currency,
+        "url": offer.url,
+        "retrieved_at": offer.retrieved_at.isoformat(),
+    }
+
+
+def _deserialize_offer(
+    raw: dict,
+    *,
+    expected_seller: str,
+    expected_market: str,
+    expected_currency: str,
+    expected_condition: str,
+    max_age_s: float,
+) -> Offer | None:
+    if not isinstance(raw, dict):
+        return None
+    if (
+        raw.get("market") != expected_market
+        or raw.get("currency") != expected_currency
+        or raw.get("condition") != expected_condition
+        or raw.get("seller") != expected_seller
+    ):
+        return None
+    url = raw.get("url")
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return None
+    try:
+        amount = Decimal(str(raw.get("amount")))
+        retrieved_at = datetime.fromisoformat(str(raw.get("retrieved_at")))
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or not (0 < amount <= 10_000_000):
+        return None
+    if retrieved_at.tzinfo is None:
+        return None
+    age_s = (datetime.now(UTC) - retrieved_at).total_seconds()
+    if age_s < -60.0 or age_s > max_age_s:
+        return None
+    title = raw.get("title")
+    binding = raw.get("binding")
+    language = raw.get("language")
+    if not (
+        isinstance(title, str)
+        and isinstance(binding, str)
+        and isinstance(language, str)
+    ):
+        return None
+    return Offer(
+        title=title,
+        binding=binding,
+        language=language,
+        isbn=raw.get("isbn") if isinstance(raw.get("isbn"), str) else None,
+        publisher=raw.get("publisher")
+        if isinstance(raw.get("publisher"), str)
+        else None,
+        amount=amount,
+        condition=expected_condition,
+        seller=expected_seller,
+        url=url,
+        retrieved_at=retrieved_at,
+        author=raw.get("author") if isinstance(raw.get("author"), str) else None,
+    )
+
+
 def value_book(
     book: Book,
     country: str,
@@ -155,6 +271,7 @@ def value_book(
     *,
     offer_cache: dict[tuple, list[Offer]] | None = None,
     cache_lock: Lock | None = None,
+    store: Storage | None = None,
 ) -> tuple[Book, list[str]]:
     updated = book.model_copy(
         update={"replacement_cost": Price(), "used_value": Price()}
@@ -183,26 +300,96 @@ def value_book(
     def title_matches(title: str) -> bool:
         return same_title(book.title or "", title)
 
-    def _cached_lookup(key: tuple, fn) -> list[Offer]:
-        if offer_cache is None or cache_lock is None:
-            return fn()
-        with cache_lock:
-            if key in offer_cache:
-                return offer_cache[key]
+    def _cached_lookup(
+        key: tuple,
+        fn,
+        *,
+        seller: str,
+        condition: str,
+        query: str,
+    ) -> list[Offer]:
+        if offer_cache is not None and cache_lock is not None:
+            with cache_lock:
+                if key in offer_cache:
+                    return offer_cache[key]
+        ttl_s = _offer_cache_ttl_s()
+        persistent_key = _offer_cache_key(key)
+        if store is not None and ttl_s > 0:
+            raw_cached = store.cached_offers(
+                persistent_key,
+                seller=seller,
+                market=country,
+                currency=currency,
+                condition=condition,
+                max_age_s=ttl_s,
+            )
+            if raw_cached is not None:
+                parsed = [
+                    offer
+                    for row in raw_cached
+                    if (
+                        offer := _deserialize_offer(
+                            row,
+                            expected_seller=seller,
+                            expected_market=country,
+                            expected_currency=currency,
+                            expected_condition=condition,
+                            max_age_s=ttl_s,
+                        )
+                    )
+                    is not None
+                ]
+                if parsed and len(parsed) == len(raw_cached):
+                    if offer_cache is not None and cache_lock is not None:
+                        with cache_lock:
+                            offer_cache.setdefault(key, parsed)
+                    return parsed
         result = fn()
-        with cache_lock:
-            offer_cache.setdefault(key, result)
+        if offer_cache is not None and cache_lock is not None:
+            with cache_lock:
+                offer_cache.setdefault(key, result)
+        if store is not None and ttl_s > 0 and result:
+            latest = max(offer.retrieved_at for offer in result)
+            store.save_offer_cache(
+                persistent_key,
+                seller=seller,
+                market=country,
+                currency=currency,
+                condition=condition,
+                query=query,
+                offers=[
+                    _serialize_offer(o, market=country, currency=currency)
+                    for o in result
+                ],
+                retrieved_at=latest,
+            )
         return result
 
     # The short title prefix works with the retailer's ranked catalogue search.
     # The full normalized title and paper coverage are checked on the product page.
     normalized_key = title_key(book.title)
     new_query = " ".join(normalized_key.split()[:4])
+    new_kwargs: dict[str, str | None] = {}
+    if _accepts_kwarg(new_offers, "author") and book.author:
+        new_kwargs["author"] = book.author
+    if _accepts_kwarg(new_offers, "publisher") and book.publisher:
+        new_kwargs["publisher"] = book.publisher
     new: Offer | None = None
     try:
         new_candidates = _cached_lookup(
-            ("new", normalized_key, new_query),
-            lambda: new_offers(new_query, title_matches, deadline),
+            (
+                "new",
+                country,
+                currency,
+                normalized_key,
+                new_query,
+                title_key(book.author or ""),
+                title_key(book.publisher or ""),
+            ),
+            lambda: new_offers(new_query, title_matches, deadline, **new_kwargs),
+            seller="Bookscape",
+            condition="new",
+            query=new_query,
         )
         new, new_note = select(book, new_candidates, "new", "Bookscape")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
@@ -212,9 +399,24 @@ def value_book(
         )
     try:
         lookup_isbn = book.isbn or (new.isbn if new else None)
+        used_kwargs: dict[str, str | None] = {}
+        if _accepts_kwarg(used_offers, "author") and book.author:
+            used_kwargs["author"] = book.author
         used_candidates = _cached_lookup(
-            ("used", normalized_key, lookup_isbn),
-            lambda: used_offers(normalized_key, lookup_isbn, title_matches, deadline),
+            (
+                "used",
+                country,
+                currency,
+                normalized_key,
+                lookup_isbn,
+                title_key(book.author or ""),
+            ),
+            lambda: used_offers(
+                normalized_key, lookup_isbn, title_matches, deadline, **used_kwargs
+            ),
+            seller="Bookchor",
+            condition="used",
+            query=normalized_key,
         )
         used, used_note = select(book, used_candidates, "used", "Bookchor")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
@@ -253,6 +455,7 @@ def price_sweep(store: Storage, sweep_id: UUID) -> Valuation:
             item_deadline,
             offer_cache=offer_cache,
             cache_lock=cache_lock,
+            store=store,
         )
 
     if workers == 1 or len(identified.books) <= 1:

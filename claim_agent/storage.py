@@ -112,6 +112,16 @@ class Storage:
                     result TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS offer_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    seller TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    condition TEXT NOT NULL,
+                    query TEXT NOT NULL,
+                    retrieved_at TEXT NOT NULL,
+                    result TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -407,6 +417,80 @@ class Storage:
                     prompt_version,
                     json.dumps(result),
                     datetime.now(UTC).isoformat(),
+                ),
+            )
+
+    def cached_offers(
+        self,
+        cache_key: str,
+        *,
+        seller: str,
+        market: str,
+        currency: str,
+        condition: str,
+        max_age_s: float,
+    ) -> list[dict] | None:
+        if max_age_s <= 0:
+            return None
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT seller, market, currency, condition, retrieved_at, result "
+                "FROM offer_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if not row:
+            return None
+        if (
+            row["seller"] != seller
+            or row["market"] != market
+            or row["currency"] != currency
+            or row["condition"] != condition
+        ):
+            return None
+        try:
+            retrieved_at = datetime.fromisoformat(row["retrieved_at"])
+            payload = json.loads(row["result"])
+        except (TypeError, ValueError):
+            return None
+        if retrieved_at.tzinfo is None or not isinstance(payload, list) or not payload:
+            return None
+        age_s = (datetime.now(UTC) - retrieved_at).total_seconds()
+        if age_s < -60.0 or age_s > max_age_s:
+            return None
+        return payload
+
+    def save_offer_cache(
+        self,
+        cache_key: str,
+        *,
+        seller: str,
+        market: str,
+        currency: str,
+        condition: str,
+        query: str,
+        offers: list[dict],
+        retrieved_at: datetime,
+    ) -> None:
+        if not offers:
+            return
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO offer_cache "
+                "(cache_key, seller, market, currency, condition, query, retrieved_at, result) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(cache_key) DO UPDATE SET "
+                "seller=excluded.seller, market=excluded.market, currency=excluded.currency, "
+                "condition=excluded.condition, query=excluded.query, "
+                "retrieved_at=excluded.retrieved_at, result=excluded.result",
+                (
+                    cache_key,
+                    seller,
+                    market,
+                    currency,
+                    condition,
+                    query,
+                    retrieved_at.isoformat(),
+                    json.dumps(offers),
                 ),
             )
 

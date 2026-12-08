@@ -320,6 +320,9 @@ class Totals(BaseModel):
     book_count: int
     books_identified: int
     books_unidentified: int
+    duplicate_candidates_excluded: int = Field(
+        default=0, exclude_if=lambda value: value == 0
+    )
     shelf_run_m: float | None = None
     books_replacement_cost: float
     books_used_value: float

@@ -316,7 +316,10 @@ function renderReport(base, packet, extraWarnings = []) {
   const bookWord = totals.book_count === 1 ? "book" : "books";
   const itemWord = packet.items.length === 1 ? "item" : "items";
   status("kpi-count-value", `${totals.book_count} ${bookWord} · ${packet.items.length} ${itemWord}`);
-  status("kpi-count-note", `${totals.books_identified} identified · ${totals.books_unidentified} unidentified`);
+  const dupNote = totals.duplicate_candidates_excluded
+    ? ` · ${totals.duplicate_candidates_excluded} duplicate review`
+    : "";
+  status("kpi-count-note", `${totals.books_identified} identified · ${totals.books_unidentified} unidentified${dupNote}`);
   status("kpi-review-value", String(packet.review_queue.length));
   status("kpi-review-note", packet.review_queue.length ? "Inspect items before claim submission" : "No exceptions flagged");
 

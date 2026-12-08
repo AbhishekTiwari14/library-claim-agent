@@ -1831,6 +1831,9 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             summary = client.get(base + "/summary").raise_for_status().json()["summary"]
 
             self.assertEqual(len(packet["books"]), 3)
+            self.assertEqual(packet["totals"]["book_count"], 2)
+            self.assertEqual(packet["totals"]["books_identified"], 2)
+            self.assertEqual(packet["totals"]["duplicate_candidates_excluded"], 1)
             alphas = [b for b in packet["books"] if b["title"] == "Book Alpha"]
             self.assertEqual(len(alphas), 2)
             self.assertTrue(alphas[1].get("duplicate_review_excluded"))
@@ -1841,6 +1844,9 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                 any("duplicate" in r["reason"].lower() for r in packet["review_queue"])
             )
             self.assertIn("INR 800.00", summary)
+            self.assertIn(
+                "1 unresolved duplicate candidate excluded for review", summary
+            )
             self.assertIn(
                 "1 inventory lines are excluded from financial totals.", summary
             )
@@ -2131,3 +2137,110 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             self.assertEqual(avail["status"], "available")
             self.assertEqual(avail["active_model"], "gemini-3.6-flash")
             self.assertEqual(probe_calls, ["gemini-3.6-flash"])
+
+    def test_reconcile_handles_vertical_perspective_shift_and_single_outlier_anchor(
+        self,
+    ):
+        img1 = solid_book_image(960, 540, "WideShelf")
+        img2 = solid_book_image(960, 540, "CloseShelf")
+        # Frame 1: wide horizontal shelf A..D left-to-right, plus Outlier on far right
+        f1_payload = json.dumps(
+            {
+                "books": [
+                    {
+                        "box_2d": [200, 100, 750, 210],
+                        "title": "Book Alpha",
+                        "author": "Author One",
+                        "verbatim_text": "Book Alpha",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [180, 220, 760, 330],
+                        "title": "Book Beta",
+                        "author": "Author Two",
+                        "verbatim_text": "Book Beta",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [210, 340, 740, 450],
+                        "title": "Book Gamma",
+                        "author": "Author Three",
+                        "verbatim_text": "Book Gamma",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [220, 820, 730, 940],
+                        "title": "Moved Stack Book",
+                        "author": "Author Four",
+                        "verbatim_text": "Moved Stack Book",
+                        "status": "identified",
+                    },
+                ],
+                "items": [],
+            }
+        )
+        # Frame 2 (no geometric overlap, rotated/shifted slightly in Y): Alpha, Beta, Gamma stay left-to-right,
+        # while vertical centers jitter in opposite direction and outlier sits left of Alpha.
+        f2_payload = json.dumps(
+            {
+                "books": [
+                    {
+                        "box_2d": [260, 120, 840, 260],
+                        "title": "Moved Stack Book",
+                        "author": "Author Four",
+                        "verbatim_text": "Moved Stack Book",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [140, 310, 860, 470],
+                        "title": "Book Alpha",
+                        "author": "Author One",
+                        "verbatim_text": "Book Alpha",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [220, 490, 880, 650],
+                        "title": "Book Beta",
+                        "author": "Author Two",
+                        "verbatim_text": "Book Beta",
+                        "status": "identified",
+                    },
+                    {
+                        "box_2d": [120, 670, 850, 840],
+                        "title": "Book Gamma",
+                        "author": "Author Three",
+                        "verbatim_text": "Book Gamma",
+                        "status": "identified",
+                    },
+                ],
+                "items": [],
+            }
+        )
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=[(f1_payload, {}), (f2_payload, {})],
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [(100, 100, 200, 400)])
+            self._upload(client, base, 1, img2, [(300, 100, 460, 460)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=3)).isoformat(),
+                    "duration_s": 3.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            pkt = client.get(base + "/packet").raise_for_status().json()
+            # Alpha, Beta, Gamma must merge cleanly instead of creating 3 duplicates (1 moved stack remains flagged/preserved).
+            titles = [b["title"] for b in rec["books"]]
+            self.assertEqual(titles.count("Book Alpha"), 1)
+            self.assertEqual(titles.count("Book Beta"), 1)
+            self.assertEqual(titles.count("Book Gamma"), 1)
+            self.assertEqual(pkt["totals"]["book_count"], 4)

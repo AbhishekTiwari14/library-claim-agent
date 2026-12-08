@@ -76,10 +76,13 @@ def calculate_totals(
             replacement.append(Decimal(str(book.replacement_cost.amount)))
         if used_ok:
             used.append(Decimal(str(book.used_value.amount)))
+    confirmed = [book for book in books if not book.duplicate_review_excluded]
+    duplicates_excluded = len(books) - len(confirmed)
     return Totals(
-        book_count=len(books),
-        books_identified=sum(book.status == "identified" for book in books),
-        books_unidentified=sum(b.status == "unidentified" for b in books),
+        book_count=len(confirmed),
+        books_identified=sum(book.status == "identified" for book in confirmed),
+        books_unidentified=sum(b.status == "unidentified" for b in confirmed),
+        duplicate_candidates_excluded=duplicates_excluded,
         books_replacement_cost=float(sum(replacement)),
         books_used_value=float(sum(used)),
         items_replacement_cost_low=float(sum(low for low, _ in ranges)),
@@ -258,12 +261,17 @@ def report_html(packet_json: str) -> str:
     )
     area = packet.room.shelved_wall_area_m2
     area_display = f"{area:.3f} m²" if area is not None else "Unavailable"
+    duplicate_note = (
+        f" Unresolved duplicate candidates excluded for review: {totals.duplicate_candidates_excluded}."
+        if totals.duplicate_candidates_excluded
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Library claim packet</title></head>
 <body><h1>Library claim packet</h1>
 <p>Sweep {sweep.id} · {escape(sweep.country)} / {escape(sweep.currency)} · {sweep.data_kind}</p>
 <p>{totals.book_count} physical books. Identified: {totals.books_identified}.
-Unidentified: {totals.books_unidentified}.</p>
+Unidentified: {totals.books_unidentified}.{duplicate_note}</p>
 <p>Included book replacement cost: {sweep.currency} {totals.books_replacement_cost:.2f}.
 Included used value: {sweep.currency} {totals.books_used_value:.2f}.
 Included non-book replacement cost: {sweep.currency} {totals.items_replacement_cost_low:.2f}–{totals.items_replacement_cost_high:.2f}.
@@ -283,9 +291,16 @@ Lines excluded from financial totals: {totals.excluded_from_totals}.</p>
 def final_summary(packet: Packet) -> str:
     """Build a deterministic spoken summary strictly from the validated packet."""
     sweep, totals, room = packet.sweep, packet.totals, packet.room
+    dup_summary = (
+        f" ({totals.duplicate_candidates_excluded} unresolved duplicate "
+        f"{'candidate' if totals.duplicate_candidates_excluded == 1 else 'candidates'} "
+        f"excluded for review)"
+        if totals.duplicate_candidates_excluded
+        else ""
+    )
     parts = [
         f"Claim summary for {sweep.country} in {sweep.currency}.",
-        f"Books: {totals.book_count} physical, {totals.books_identified} identified, {totals.books_unidentified} unidentified.",
+        f"Books: {totals.book_count} physical{dup_summary}, {totals.books_identified} identified, {totals.books_unidentified} unidentified.",
         f"Included book replacement total: {sweep.currency} {totals.books_replacement_cost:.2f}; used value: {sweep.currency} {totals.books_used_value:.2f}.",
     ]
     if packet.items:

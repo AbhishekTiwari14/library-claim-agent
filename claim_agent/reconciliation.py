@@ -612,10 +612,14 @@ def _chain_project(
     return projected_boxes
 
 
-def _order_consistent(pairs: list[tuple[Box, Box]]) -> bool:
-    """Verify co-occurring matched books preserve left-to-right or top-to-bottom order."""
+def _pair_inversions(pairs: list[tuple[Box, Box]]) -> list[int]:
+    """Count dominant-axis order inversions involving each anchor pair."""
     if len(pairs) < 2:
-        return False
+        return [0] * len(pairs)
+    src_xs = [_box_center(s)[0] for s, _ in pairs]
+    src_ys = [_box_center(s)[1] for s, _ in pairs]
+    check_x = (max(src_xs) - min(src_xs)) >= (max(src_ys) - min(src_ys))
+    conflicts = [0] * len(pairs)
     for i in range(len(pairs)):
         cx1_s, cy1_s = _box_center(pairs[i][0])
         cx1_d, cy1_d = _box_center(pairs[i][1])
@@ -624,19 +628,31 @@ def _order_consistent(pairs: list[tuple[Box, Box]]) -> bool:
             cx2_d, cy2_d = _box_center(pairs[j][1])
             dx_s, dy_s = cx2_s - cx1_s, cy2_s - cy1_s
             dx_d, dy_d = cx2_d - cx1_d, cy2_d - cy1_d
-            if (
-                abs(dx_s) >= max(40.0, 0.25 * abs(dy_s))
-                and abs(dx_d) >= max(40.0, 0.25 * abs(dy_d))
-                and (dx_s * dx_d) < 0
-            ):
-                return False
-            if (
+            inverted = False
+            if check_x:
+                if (
+                    abs(dx_s) >= max(40.0, 0.25 * abs(dy_s))
+                    and abs(dx_d) >= max(40.0, 0.25 * abs(dy_d))
+                    and (dx_s * dx_d) < 0
+                ):
+                    inverted = True
+            elif (
                 abs(dy_s) >= max(40.0, 0.25 * abs(dx_s))
                 and abs(dy_d) >= max(40.0, 0.25 * abs(dx_d))
                 and (dy_s * dy_d) < 0
             ):
-                return False
-    return True
+                inverted = True
+            if inverted:
+                conflicts[i] += 1
+                conflicts[j] += 1
+    return conflicts
+
+
+def _order_consistent(pairs: list[tuple[Box, Box]]) -> bool:
+    """Verify co-occurring matched books preserve shelf order along the dominant axis."""
+    if len(pairs) < 2:
+        return False
+    return not any(_pair_inversions(pairs))
 
 
 @dataclass
@@ -645,6 +661,43 @@ class _VisionTrack:
     boxes_by_view: dict[int, Box] = field(default_factory=dict)
     source_frame: Frame | None = None
     uncorroborated_hold_reason: str | None = None
+
+
+def _filter_consistent_anchors(
+    anchor_pairs: list[tuple[int, int]],
+    existing_count: int,
+    proposals: Sequence[ValidatedBookProposal],
+    tracks: list[_VisionTrack],
+    prev_idx: int,
+) -> list[tuple[int, int]]:
+    """Drop minority contradictory anchor outliers while preserving confirmed existing anchors."""
+    kept = list(anchor_pairs)
+    min_keep = max(2, (len(anchor_pairs) // 2) + 1)
+    while len(kept) >= 2:
+        box_pairs = [
+            (tracks[t_idx].boxes_by_view[prev_idx], proposals[o_idx].box.bbox_xyxy)
+            for o_idx, t_idx in kept
+        ]
+        conflicts = _pair_inversions(box_pairs)
+        if not any(conflicts):
+            return kept if len(kept) >= min_keep else []
+        # Never drop existing geometric anchors; only prune new Pass-2 candidate outliers.
+        droppable = [
+            idx
+            for idx in range(len(kept))
+            if idx >= existing_count and conflicts[idx] > 0
+        ]
+        if not droppable:
+            return []
+        worst_idx = max(
+            droppable,
+            key=lambda idx: (
+                conflicts[idx],
+                0 if proposals[kept[idx][0]].title is not None else 1,
+            ),
+        )
+        kept.pop(worst_idx)
+    return []
 
 
 def _unresolved_hold_reason(
@@ -993,7 +1046,13 @@ def _reconcile_vision_sweep(
                 if len(t_list) == 1 and track_claims[t_list[0]] == 1:
                     new_anchor_pairs.append((o_idx, t_list[0]))
 
-            anchor_pairs = existing_anchors + new_anchor_pairs
+            anchor_pairs = _filter_consistent_anchors(
+                existing_anchors + new_anchor_pairs,
+                len(existing_anchors),
+                proposals,
+                tracks,
+                prev_idx,
+            )
             if len(anchor_pairs) < 2:
                 continue
             box_pairs = [
@@ -1003,8 +1062,7 @@ def _reconcile_vision_sweep(
                 )
                 for o_idx, t_idx in anchor_pairs
             ]
-            if not _order_consistent(box_pairs):
-                continue
+            new_anchor_pairs = [pair for pair in anchor_pairs[len(existing_anchors) :]]
 
             for o_idx, t_idx in new_anchor_pairs:
                 matched_obs[o_idx] = t_idx
