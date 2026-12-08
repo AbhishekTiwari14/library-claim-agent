@@ -861,15 +861,15 @@ def _frame_clarity_score(
 ) -> float:
     quality = analysis.get("quality") or {}
     blurred = bool(quality.get("blurred"))
-    sharpness = min(float(quality.get("sharpness") or 0.0), 600.0)
+    sharpness = min(float(quality.get("sharpness") or 0.0), 2000.0) * 0.35
     yolo_count = len(analysis.get("books") or [])
-    score = sharpness + min(yolo_count, 5) * 40.0
+    score = sharpness + min(yolo_count, 12) * 35.0
     if not blurred:
         score += 500.0
     if yolo_count > 0:
-        score += 600.0
+        score += 500.0
     if has_overlap_with_prev:
-        score -= 200.0
+        score -= 400.0
     return score
 
 
@@ -959,15 +959,20 @@ def _error_status_code(exc: Exception) -> int | None:
     code = getattr(exc, "code", None)
     if isinstance(code, int):
         return code
+    direct_status = getattr(exc, "status_code", None)
+    if isinstance(direct_status, int):
+        return direct_status
     resp_code = getattr(getattr(exc, "response", None), "status_code", None)
     return resp_code if isinstance(resp_code, int) else None
 
 
 def _thinking_config(model: str, types_mod: object) -> object | None:
     norm = model.casefold()
-    if "3.5" in norm or "2.5" in norm:
+    if "3.5" in norm and "lite" in norm:
+        return types_mod.ThinkingConfig(thinking_level=types_mod.ThinkingLevel.MINIMAL)  # type: ignore[attr-defined]
+    if "3.5" in norm or "2.5" in norm or "3.7" in norm:
         return types_mod.ThinkingConfig(thinking_budget=0)  # type: ignore[attr-defined]
-    if "3.6" in norm or "3.7" in norm:
+    if "3.6" in norm:
         return types_mod.ThinkingConfig(thinking_level=types_mod.ThinkingLevel.MINIMAL)  # type: ignore[attr-defined]
     if "3.8" in norm:
         return types_mod.ThinkingConfig(thinking_level=types_mod.ThinkingLevel.LOW)  # type: ignore[attr-defined]
@@ -1090,6 +1095,8 @@ def analyze_sweep_with_vision(
     exhausted_msg: dict[str, str] = {}
     unavailable_reason: dict[str, str] = {}
     consecutive_errors: dict[str, int] = {}
+    model_successes: dict[str, int] = {}
+    workers_count = vision_max_concurrency()
     fallback_used = False
     state_lock = Lock()
     reuse_legacy_books = os.environ.get(
@@ -1140,15 +1147,23 @@ def analyze_sweep_with_vision(
         limiter = limiters[target_model]
         last_exc: Exception | None = None
         req_timeout = vision_request_timeout_s()
+        model_rpm = vision_rpm_for_model(target_model)
         min_viable_s = (
             min(req_timeout, 8.0) if req_timeout >= 8.0 else max(1.0, req_timeout * 0.5)
         )
-        for _attempt in range(2):
+        max_attempts = (
+            3 if (workers_count > 1 or model_successes.get(target_model, 0) > 0) else 2
+        )
+        for attempt in range(max_attempts):
             with state_lock:
                 if (quota_stop := exhausted_msg.get(target_model)) is not None:
                     return "quota", quota_stop
                 if (unavail := unavailable_reason.get(target_model)) is not None:
                     return "error", unavail
+                if attempt == 2 and (
+                    model_successes.get(target_model, 0) == 0 and workers_count == 1
+                ):
+                    break
             now_left = deadline - monotonic()
             if now_left < min_viable_s:
                 return (
@@ -1197,6 +1212,9 @@ def analyze_sweep_with_vision(
                     )
                 with state_lock:
                     consecutive_errors[target_model] = 0
+                    model_successes[target_model] = (
+                        model_successes.get(target_model, 0) + 1
+                    )
                     results_by_id[frame.id] = (
                         frame,
                         data,
@@ -1238,11 +1256,20 @@ def analyze_sweep_with_vision(
                         consecutive_errors.get(target_model, 0) + 1
                     )
                     err_count = consecutive_errors[target_model]
+                    proven = model_successes.get(target_model, 0) > 0
+                    fast_transient = (
+                        status_code == 503 and (perf_counter() - req_start) < 8.0
+                    )
+                    err_limit = (
+                        max(4, workers_count * 2)
+                        if (fast_transient and (proven or workers_count > 1))
+                        else 2
+                    )
                     if status_code in {401, 403, 404}:
                         unavail_msg = f"Gemini Vision ({target_model}) unavailable (HTTP {status_code})."
                         unavailable_reason[target_model] = unavail_msg
                         return "error", unavail_msg
-                    if err_count >= 2:
+                    if err_count >= err_limit:
                         unavail_msg = f"Gemini Vision ({target_model}) unavailable after consecutive errors ({type(exc).__name__})."
                         unavailable_reason[target_model] = unavail_msg
                         return "error", unavail_msg
@@ -1250,6 +1277,14 @@ def analyze_sweep_with_vision(
                     return (
                         "error",
                         f"Gemini Vision ({target_model}) request failed: {type(exc).__name__} (HTTP {status_code}).",
+                    )
+                if (
+                    fast_transient
+                    and model_rpm >= 10.0
+                    and (deadline - monotonic()) > min_viable_s + 2.0
+                ):
+                    sleep(
+                        min(2.0 * (attempt + 1), deadline - monotonic() - min_viable_s)
                     )
         return (
             "error",

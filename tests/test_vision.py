@@ -2379,3 +2379,127 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             rec = client.post(base + "/reconcile").raise_for_status().json()
             self.assertEqual(vision_calls, 1)
             self.assertEqual(rec["books"][0]["title"], "Deep Work")
+
+    def test_thinking_config_selects_valid_modes_for_35_lite_and_37(self):
+        from google.genai import types
+
+        from claim_agent.vision import _thinking_config
+
+        cfg_35_lite = _thinking_config("gemini-3.5-flash-lite", types)
+        self.assertIsNotNone(cfg_35_lite)
+        self.assertEqual(cfg_35_lite.thinking_level, types.ThinkingLevel.MINIMAL)
+
+        cfg_35 = _thinking_config("gemini-3.5-flash", types)
+        self.assertIsNotNone(cfg_35)
+        self.assertEqual(cfg_35.thinking_budget, 0)
+
+        cfg_37 = _thinking_config("gemini-3.7-flash", types)
+        self.assertIsNotNone(cfg_37)
+        self.assertEqual(cfg_37.thinking_budget, 0)
+
+        cfg_36 = _thinking_config("gemini-3.6-flash", types)
+        self.assertIsNotNone(cfg_36)
+        self.assertEqual(cfg_36.thinking_level, types.ThinkingLevel.MINIMAL)
+
+    def test_proven_model_recovers_from_transient_503_spike_under_concurrency(self):
+        class Server503Error(RuntimeError):
+            status_code = 503
+
+        img1 = solid_book_image(800, 600, "R1")
+        img2 = solid_book_image(800, 600, "R2")
+        img3 = solid_book_image(800, 600, "R3")
+        payloads = {
+            "R1": json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 100, 800, 300],
+                            "title": "Deep Work",
+                            "author": "Cal Newport",
+                            "verbatim_text": "Deep Work Cal Newport",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+            "R2": json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 320, 800, 520],
+                            "title": "Clean Code",
+                            "author": "Robert Martin",
+                            "verbatim_text": "Clean Code Robert Martin",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+            "R3": json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 550, 800, 750],
+                            "title": "The Alchemist",
+                            "author": "Paulo Coelho",
+                            "verbatim_text": "The Alchemist Paulo Coelho",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+        calls: list[str] = []
+        failed_twice = 0
+
+        def flaky_503(data, *, model, api_key, timeout_s):
+            nonlocal failed_twice
+            calls.append(model)
+            # First call succeeds so model is proven; next 2 calls hit fast 503s; retries succeed.
+            if data == img1:
+                return payloads["R1"], {}
+            if failed_twice < 2:
+                failed_twice += 1
+                raise Server503Error("503 UNAVAILABLE")
+            return payloads["R2" if data == img2 else "R3"], {}
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env.update(
+            {
+                "GOOGLE_API_KEY": "test-key",
+                "GEMINI_VISION_MODEL": "gemini-3.1-flash-lite",
+                "GEMINI_VISION_FALLBACK_MODELS": "gemini-3.5-flash-lite",
+                "GEMINI_VISION_CONCURRENCY": "2",
+                "GEMINI_VISION_RPM": "60",
+            }
+        )
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("claim_agent.vision.sleep"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json", side_effect=flaky_503
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            for idx, im in enumerate((img1, img2, img3)):
+                self._upload(client, base, idx, im, [LEFT])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=10)).isoformat(),
+                    "duration_s": 10.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            titles = {b["title"] for b in rec["books"] if b.get("title")}
+            self.assertEqual(titles, {"Deep Work", "Clean Code", "The Alchemist"})
+            # Proven model recovered without tripping fallback!
+            self.assertTrue(all(m == "gemini-3.1-flash-lite" for m in calls))

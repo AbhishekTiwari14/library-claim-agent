@@ -240,3 +240,19 @@ After End sweep finishes downstream stages, `GET /api/sweeps/{sweep_id}/summary`
 - Add bounded non-blocking `schedule_capture_prewarm` (`GEMINI_VISION_PREWARM=false` code default, `true` in `.env` / `.env.example` for Flash-Lite sharp frames, max `3` frames `>= 35 s` apart) and deduplicate against `_PREWARM_FUTURES` in `analyze_sweep_with_vision`.
 - Configure `.env` and `.env.example` with `GEMINI_VISION_MODEL=gemini-3.1-flash-lite`, `GEMINI_VISION_FALLBACK_MODELS=gemini-3.5-flash-lite,gemini-3.6-flash`, `GEMINI_VISION_CONCURRENCY=2`, `GEMINI_VISION_RPM=12.0`, `GEMINI_VISION_REQUEST_TIMEOUT_S=35.0`, `GEMINI_VISION_DEADLINE_S=85.0`, and `GEMINI_VISION_PREWARM=true` (keeping code defaults in `DEFAULT_*` constants unchanged for deterministic unit tests).
 - **Measured vs Projected:** Measured offline cached `ee98d410` local/pricing replay: `16.056 s` (`6.892 s` reconcile including `0.850 s` bytes + `1.356 s` frame selection, `0.021 s` identify, `6.871 s` cached price, `2.009 s` items, `0.215 s` packet+summary). Projected live End-sweep latency with `12 RPM` (`5 s` stagger), `concurrency=2`, `35 s` timeout, and `85 s` hard Vision deadline: **`~48–65 s`** typical (`~31–45 s` with prewarm hits) and **`<= 112 s` worst-case** (`< 120 s`).
+
+
+## D-028 — Sweep `036ae9be` 5/6 frame failure audit: `3.5-flash-lite`/`3.7-flash` `thinking_config` `400` fix, fast `503` resilience, and clarity tie-breaker fix
+
+**Observation:**
+1. Demo sweep `036ae9be-dd65-4a71-97e9-c9ba72935c8c` (`37` frames, `158.037 s` capture) processed only `1/6` representative frames (`F06` `bfd6d0b4`, `21.906 s`, `3,265` tok -> `12` books, `8` titles, `3` non-book items):
+   - Two fast `503 UNAVAILABLE` responses hit `gemini-3.1-flash-lite` under `concurrency=2`, immediately tripping `consecutive_errors >= 2` and permanently blacklisting the proven primary model for all remaining 5 frames.
+   - Fallback #1 (`gemini-3.5-flash-lite`) failed with `ClientError (HTTP 400)` because `_thinking_config()` applied `thinking_budget=0` (`"3.5" in norm`) rather than `ThinkingLevel.MINIMAL`, and `gemini-3.7-flash` suffered the inverse bug (`ThinkingLevel.MINIMAL` instead of `thinking_budget=0`), both confirmed via isolated API probes (`task-2437`).
+   - `_frame_clarity_score` capped sharpness at `600.0` and `yolo_count` at `5`, causing Bucket 1 of `036ae9be` to tie at `1900.0` and select `F06` (`sharp=761.2`) over sharper `F09` (`sharp=1858.5`) and `F08` (`yolo=11`).
+2. Live free-tier probes (`14:30–14:34 UTC`) showed `gemini-3.6-flash` and `gemini-3.5-flash` at `429 RESOURCE_EXHAUSTED`, while `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.7-flash`, and `gemini-3.8-flash` all have active quota but returned external `503 UNAVAILABLE` (`This model is currently experiencing high demand`).
+
+**Decision:**
+- Fix `_thinking_config()` (`claim_agent/vision.py`) to send `ThinkingLevel.MINIMAL` for `3.5-flash-lite` / `3.6-flash` and `thinking_budget=0` for `3.5-flash` / `2.5` / `3.7-flash` (eliminating `HTTP 400 INVALID_ARGUMENT` rejections).
+- Track `model_successes` and `fast_transient` (`503 < 8 s`): raise consecutive circuit-breaker threshold to `max(4, workers * 2)` once a model succeeds or runs concurrently, add up to 3 attempts with bounded `<= 2–4 s` backoff on fast `503`s under `>= 10 RPM`, and keep fast-fail `err_limit = 2` for dead unstarted `concurrency=1` models.
+- Update `_frame_clarity_score()` scaling (`sharpness * 0.35` up to `2000`, `yolo_count` up to `12`, `-400.0` overlap penalty), upgrading `036ae9be` Bucket 1 from `F06` (`sharp=761.2`) to `F09` (`sharp=1858.5`) and Bucket 5 to `F26` (`sharp=965.9`).
+- Set `.env` / `.env.example` to `GEMINI_VISION_FALLBACK_MODELS=gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.8-flash`, `GEMINI_VISION_RPM=10.0`, `GEMINI_VISION_CONCURRENCY=2`, `GEMINI_VISION_DEADLINE_S=95.0`, and `GEMINI_VISION_PREWARM=false` (avoiding unaligned `F00` capture-time `503` contention).

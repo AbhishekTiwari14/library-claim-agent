@@ -1,7 +1,16 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Diagnosed `ee98d410` `>3 min` post-sweep critical path and hardened latency under `< 120 s` (`D-027`): switched runtime config to `gemini-3.1-flash-lite` primary, model-aware `12.0 RPM` (`5 s` spacing) with automatic `4.0 RPM` cap on non-lite fallback, `concurrency=2`, `35 s` request timeout, `85 s` hard Vision deadline, `< 8 s` tail guard preventing `HTTP 400`, and opt-in background capture prewarm (`GEMINI_VISION_PREWARM=true`). Verified `0`-quota cached `ee98d410` local replay in `16.056 s` + full test suite.
+**Status:** Audited sweep `036ae9be` (`1/6` Vision frames, `12/14` books, `8` titles) (`D-028`): fixed `HTTP 400 INVALID_ARGUMENT` bugs in `_thinking_config()` (`gemini-3.5-flash-lite` -> `MINIMAL`, `gemini-3.7-flash` -> `thinking_budget=0`), hardened `503` transient spike resilience so proven/concurrent models do not blacklist at `2` fast `503`s (`3` attempts + `2–4 s` backoff), removed the `600.0` sharpness cap in `_frame_clarity_score()` (`F09` `1858.5` beats `F06` `761.2`), and updated `.env`/`.env.example` to `GEMINI_VISION_FALLBACK_MODELS=gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.8-flash` (`10 RPM`, `concurrency=2`, `PREWARM=false`). Note: external Google free-tier APIs currently return server-side `503 UNAVAILABLE` during peak demand (`task-2454`/`task-2480`).
+
+## Sweep `036ae9be` `5/6` failure audit, `thinking_config` fix, and `503` resilience (`D-028`)
+
+1. **Exact causes of `036ae9be-dd65-4a71-97e9-c9ba72935c8c` (`37` frames, `158.037 s` capture) failing `5/6` frames:**
+   - Frame `F06` (`bfd6d0b4`) succeeded in `21.906 s` (`3,265` tok -> `12` books, `8` identified titles, `3` non-book items), then two fast concurrent `503 UNAVAILABLE` errors hit `gemini-3.1-flash-lite` and tripped `consecutive_errors >= 2`, blacklisting it permanently for all remaining 5 frames.
+   - Fallback #1 (`gemini-3.5-flash-lite`) failed with `ClientError (HTTP 400)` because `_thinking_config()` passed `thinking_budget=0` instead of `ThinkingLevel.MINIMAL`, and `gemini-3.7-flash` had the inverse `MINIMAL` `400` bug (`task-2437`). Fallback #2 (`gemini-3.6-flash`) was `429 RESOURCE_EXHAUSTED`.
+   - `_frame_clarity_score()` capped sharpness at `600.0` and `yolo_count` at `5`, tying `F06` (`sharp=761.2`) with `F08` (`yolo=11`) and `F09` (`sharp=1858.5`).
+2. **Fixes applied (`claim_agent/vision.py`, `.env`, `.env.example`, `tests/test_vision.py`):**
+   - Fixed `_thinking_config()` (`3.5-flash-lite`/`3.6` -> `MINIMAL`; `3.5-flash`/`2.5`/`3.7` -> `budget=0`), tracked `model_successes` so proven/concurrent models require `max(4, workers * 2)` errors before tripping and retry fast `503`s (`< 8 s`) up to `3` times with `2–4 s` backoff, updated `_frame_clarity_score()` (`sharpness * 0.35` up to `2000`, `yolo_count` up to `12`, `-400.0` overlap penalty -> selects `F09` `1858.5` & `F26` `965.9` on `036ae9be`), disabled capture prewarm contention (`PREWARM=false`), and expanded fallbacks to `gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.8-flash`.
 
 ## Sweep `ee98d410` post-sweep latency audit & `< 120 s` hardening (`D-027`)
 
