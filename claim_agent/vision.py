@@ -9,7 +9,7 @@ import math
 import os
 import re
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from io import BytesIO
 from threading import Lock
@@ -317,6 +317,19 @@ def vision_rpm() -> float:
     return _bounded_float("GEMINI_VISION_RPM", DEFAULT_RPM, 1.0, 60.0)
 
 
+def vision_rpm_for_model(model: str) -> float:
+    """Apply Flash-Lite RPM directly while keeping heavier models under free-tier 5 RPM caps."""
+    rpm = vision_rpm()
+    if "flash-lite" not in model.casefold() and rpm > DEFAULT_RPM:
+        return _bounded_float("GEMINI_VISION_FLASH_RPM", DEFAULT_RPM, 1.0, rpm)
+    return rpm
+
+
+def vision_prewarm_enabled() -> bool:
+    flag = os.environ.get("GEMINI_VISION_PREWARM", "").strip().casefold()
+    return flag in {"1", "true", "yes", "on"}
+
+
 def vision_request_timeout_s() -> float:
     return _bounded_float(
         "GEMINI_VISION_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S, 2.0, 120.0
@@ -335,6 +348,13 @@ def vision_readiness_ttl_s() -> float:
 
 _READINESS_LOCK = Lock()
 _READINESS_CACHE: tuple[tuple[str, tuple[str, ...]], float, dict] | None = None
+_PREWARM_LOCK = Lock()
+_PREWARM_EXECUTOR: ThreadPoolExecutor | None = None
+_PREWARM_SWEEPS: dict[UUID, tuple[float, int]] = {}
+_PREWARM_FUTURES: dict[str, Future[None]] = {}
+_PREWARM_LIMITERS: dict[str, tuple[float, RateLimiter]] = {}
+_PREWARM_INTERVAL_S = 35.0
+_PREWARM_MAX_PER_SWEEP = 3
 
 
 def _reset_readiness_cache() -> None:
@@ -1047,11 +1067,11 @@ def analyze_sweep_with_vision(
     selected = select_representative_frames(all_frames, vision_max_frames())
     fallback_chain = list(vision_fallback_models())
     model_chain = [model_name, *fallback_chain]
-    rpm = vision_rpm()
-    limiters: dict[str, RateLimiter] = {cand: RateLimiter(rpm) for cand in model_chain}
+    limiters: dict[str, RateLimiter] = {
+        cand: RateLimiter(vision_rpm_for_model(cand)) for cand in model_chain
+    }
     deadline = monotonic() + vision_deadline_s()
     key_secret = api_key()
-    req_timeout = vision_request_timeout_s()
 
     results_by_id: dict[
         UUID,
@@ -1089,16 +1109,17 @@ def analyze_sweep_with_vision(
             props, item_props, revs, has_items = validate_frame_inventory(
                 raw_json, frame, data, active_model, latency_ms
             )
-            results_by_id[frame.id] = (
-                frame,
-                data,
-                props,
-                item_props,
-                revs,
-                True,
-                has_items,
-                active_model,
-            )
+            with state_lock:
+                results_by_id[frame.id] = (
+                    frame,
+                    data,
+                    props,
+                    item_props,
+                    revs,
+                    True,
+                    has_items,
+                    active_model,
+                )
             return True
         except (ValidationError, ValueError, TypeError):
             return False
@@ -1118,18 +1139,27 @@ def analyze_sweep_with_vision(
     ) -> tuple[Literal["ok", "quota", "error"], str | None]:
         limiter = limiters[target_model]
         last_exc: Exception | None = None
+        req_timeout = vision_request_timeout_s()
+        min_viable_s = (
+            min(req_timeout, 8.0) if req_timeout >= 8.0 else max(1.0, req_timeout * 0.5)
+        )
         for _attempt in range(2):
             with state_lock:
                 if (quota_stop := exhausted_msg.get(target_model)) is not None:
                     return "quota", quota_stop
                 if (unavail := unavailable_reason.get(target_model)) is not None:
                     return "error", unavail
-            if monotonic() >= deadline:
+            now_left = deadline - monotonic()
+            if now_left < min_viable_s:
                 return (
                     "error",
                     f"Gemini Vision ({target_model}) request failed: {type(last_exc).__name__}."
                     if last_exc is not None
-                    else f"Gemini Vision ({target_model}) deadline exceeded.",
+                    else (
+                        f"Skipped ({target_model}) before Gemini request timeout budget."
+                        if now_left > 0
+                        else f"Gemini Vision ({target_model}) deadline exceeded."
+                    ),
                 )
             if not limiter.acquire(deadline):
                 return (
@@ -1138,9 +1168,17 @@ def analyze_sweep_with_vision(
                     if last_exc is not None
                     else f"Skipped ({target_model}) before Gemini request timeout budget.",
                 )
+            after_wait_left = deadline - monotonic()
+            if after_wait_left < min_viable_s:
+                return (
+                    "error",
+                    f"Gemini Vision ({target_model}) request failed: {type(last_exc).__name__}."
+                    if last_exc is not None
+                    else f"Skipped ({target_model}) before Gemini request timeout budget.",
+                )
             req_start = perf_counter()
             try:
-                remaining = max(2.0, min(req_timeout, deadline - monotonic()))
+                remaining = min(req_timeout, after_wait_left)
                 raw_json, usage = generate_frame_vision_json(
                     data, model=target_model, api_key=key_secret, timeout_s=remaining
                 )
@@ -1159,16 +1197,16 @@ def analyze_sweep_with_vision(
                     )
                 with state_lock:
                     consecutive_errors[target_model] = 0
-                results_by_id[frame.id] = (
-                    frame,
-                    data,
-                    props,
-                    item_props,
-                    revs,
-                    False,
-                    has_items,
-                    target_model,
-                )
+                    results_by_id[frame.id] = (
+                        frame,
+                        data,
+                        props,
+                        item_props,
+                        revs,
+                        False,
+                        has_items,
+                        target_model,
+                    )
                 return "ok", None
             except (ValidationError, ValueError) as exc:
                 return (
@@ -1252,6 +1290,22 @@ def analyze_sweep_with_vision(
         failure_notes: list[str] = []
         for idx, cand in enumerate(model_chain):
             ckey = cache_key(frame.sha256, cand)
+            with _PREWARM_LOCK:
+                inflight = _PREWARM_FUTURES.get(ckey)
+            if inflight is not None:
+                wait_budget = max(0.0, deadline - monotonic())
+                if wait_budget > 0.5:
+                    try:
+                        inflight.result(timeout=wait_budget)
+                    except Exception as exc:  # noqa: BLE001 - best-effort prewarm join
+                        _LOG.debug("Inflight vision prewarm wait failed: %s", exc)
+                with _CACHE_LOCK:
+                    cached_after = store.cached_vision(ckey)
+                if _try_cache(frame, data, cached_after, cand):
+                    if cand != model_name:
+                        with state_lock:
+                            fallback_used = True
+                    return
             with state_lock:
                 stop_msg = exhausted_msg.get(cand) or unavailable_reason.get(cand)
             if stop_msg is not None:
@@ -1267,26 +1321,29 @@ def analyze_sweep_with_vision(
                 tripped_unavail = unavailable_reason.get(cand)
             if outcome == "error" and tripped_unavail is None:
                 if not _fallback_legacy(frame, data, cand):
-                    errors.append(
-                        (
-                            frame,
-                            outcome_msg or f"Gemini Vision ({cand}) request failed.",
+                    with state_lock:
+                        errors.append(
+                            (
+                                frame,
+                                outcome_msg
+                                or f"Gemini Vision ({cand}) request failed.",
+                            )
                         )
-                    )
                 return
             failure_notes.append(
                 f"{cand}: {outcome_msg or tripped_unavail or 'unavailable'}"
             )
 
         if not _fallback_legacy(frame, data, *reversed(model_chain)):
-            errors.append(
-                (
-                    frame,
-                    "All configured Gemini Vision models failed ("
-                    + "; ".join(failure_notes)
-                    + ").",
+            with state_lock:
+                errors.append(
+                    (
+                        frame,
+                        "All configured Gemini Vision models failed ("
+                        + "; ".join(failure_notes)
+                        + ").",
+                    )
                 )
-            )
 
     with ThreadPoolExecutor(max_workers=vision_max_concurrency()) as pool:
         futures = [pool.submit(process_frame, item) for item in selected]
@@ -1418,3 +1475,92 @@ def analyze_sweep_with_vision(
         reviews=reviews,
         processing_ms=round((perf_counter() - started) * 1000, 2),
     )
+
+
+def schedule_capture_prewarm(
+    store: Storage, sweep_id: UUID, frame_id: UUID, analysis: dict
+) -> bool:
+    """Optionally pre-warm vision_cache during capture without blocking HTTP or Live voice."""
+    if not vision_prewarm_enabled() or not vision_enabled():
+        return False
+    model_name = vision_model()
+    if "flash-lite" not in model_name.casefold():
+        return False
+    quality = analysis.get("quality") or {}
+    if quality.get("blurred") or not (analysis.get("books") or []):
+        return False
+    now = monotonic()
+    with _PREWARM_LOCK:
+        last_at, count = _PREWARM_SWEEPS.get(sweep_id, (0.0, 0))
+        if count >= _PREWARM_MAX_PER_SWEEP:
+            return False
+        if count > 0 and (now - last_at) < _PREWARM_INTERVAL_S:
+            return False
+        if len(_PREWARM_SWEEPS) >= 64:
+            _PREWARM_SWEEPS.clear()
+        _PREWARM_SWEEPS[sweep_id] = (now, count + 1)
+
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT id, frame_ref, captured_at, media_type, width_px, height_px, sha256 "
+            "FROM frames WHERE sweep_id = ? AND id = ?",
+            (str(sweep_id), str(frame_id)),
+        ).fetchone()
+    if row is None:
+        return False
+    frame = Frame(**dict(row))
+    ckey = cache_key(frame.sha256, model_name)
+    with _CACHE_LOCK:
+        if store.cached_vision(ckey) is not None:
+            return False
+    data = store.evidence_bytes(sweep_id, frame)
+    key_secret = api_key()
+    req_timeout = vision_request_timeout_s()
+    rpm = vision_rpm_for_model(model_name)
+
+    def _run_prewarm() -> None:
+        try:
+            with _PREWARM_LOCK:
+                entry = _PREWARM_LIMITERS.get(model_name)
+                if entry is None or entry[0] != rpm:
+                    limiter = RateLimiter(rpm)
+                    _PREWARM_LIMITERS[model_name] = (rpm, limiter)
+                else:
+                    limiter = entry[1]
+            req_start = perf_counter()
+            deadline = monotonic() + req_timeout + 15.0
+            if not limiter.acquire(deadline):
+                return
+            raw_json, usage = generate_frame_vision_json(
+                data,
+                model=model_name,
+                api_key=key_secret,
+                timeout_s=min(req_timeout, max(8.0, deadline - monotonic())),
+            )
+            latency_ms = round((perf_counter() - req_start) * 1000, 2)
+            validate_frame_inventory(raw_json, frame, data, model_name, latency_ms)
+            payload = {
+                "raw_json": raw_json,
+                "usage": usage,
+                "latency_ms": latency_ms,
+            }
+            with _CACHE_LOCK:
+                store.save_vision_cache(
+                    ckey, frame.sha256, model_name, PROMPT_VERSION, payload
+                )
+        except Exception as exc:  # noqa: BLE001 - best-effort prewarm never breaks live capture
+            _LOG.debug("Background vision prewarm skipped (%s: %s)", model_name, exc)
+        finally:
+            with _PREWARM_LOCK:
+                _PREWARM_FUTURES.pop(ckey, None)
+
+    with _PREWARM_LOCK:
+        global _PREWARM_EXECUTOR
+        if ckey in _PREWARM_FUTURES:
+            return False
+        if _PREWARM_EXECUTOR is None:
+            _PREWARM_EXECUTOR = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="vision-prewarm"
+            )
+        _PREWARM_FUTURES[ckey] = _PREWARM_EXECUTOR.submit(_run_prewarm)
+    return True

@@ -49,7 +49,7 @@ from .pricing import price_sweep
 from .reconciliation import live_excluded_boxes, reconcile_sweep
 from .shelving import measure_shelving
 from .storage import Storage
-from .vision import check_vision_readiness
+from .vision import check_vision_readiness, schedule_capture_prewarm
 from .voice import summary_voice_connection, voice_connection
 
 MAX_FRAME_BYTES = 32 * 1024 * 1024
@@ -69,6 +69,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post(base + "/analysis/{frame_id}")
     def analyze_frame(sweep_id: UUID, frame_id: UUID) -> dict:
         result = analysis.analyze(sweep_id, frame_id)
+        schedule_capture_prewarm(store, sweep_id, frame_id, result)
         return {
             **result,
             "excluded_books": live_excluded_boxes(store, sweep_id, result),

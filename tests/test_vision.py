@@ -2244,3 +2244,138 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             self.assertEqual(titles.count("Book Beta"), 1)
             self.assertEqual(titles.count("Book Gamma"), 1)
             self.assertEqual(pkt["totals"]["book_count"], 4)
+
+    def test_flash_lite_rpm_model_cap_and_viable_deadline_guard(self):
+        from claim_agent.vision import vision_rpm_for_model
+
+        img1 = solid_book_image(800, 600, "G1")
+        img2 = solid_book_image(800, 600, "G2")
+        payload_1 = json.dumps(
+            {
+                "books": [
+                    {
+                        "box_2d": [150, 100, 800, 300],
+                        "title": "Deep Work",
+                        "author": "Cal Newport",
+                        "verbatim_text": "Deep Work Cal Newport",
+                        "status": "identified",
+                    }
+                ],
+                "items": [],
+            }
+        )
+        now = 0.0
+        calls: list[tuple[str, float]] = []
+
+        def fake_monotonic() -> float:
+            return now
+
+        def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += max(0.0, seconds)
+
+        def slow_first_call(_data, *, model, api_key, timeout_s):
+            nonlocal now
+            calls.append((model, timeout_s))
+            now += 15.0  # leaves only 5.0s against 20s deadline (< 8s minimum viable budget)
+            return payload_1, {}
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env.update(
+            {
+                "GOOGLE_API_KEY": "test-key",
+                "GEMINI_VISION_MODEL": "gemini-3.1-flash-lite",
+                "GEMINI_VISION_RPM": "12.0",
+                "GEMINI_VISION_CONCURRENCY": "1",
+                "GEMINI_VISION_REQUEST_TIMEOUT_S": "35.0",
+                "GEMINI_VISION_DEADLINE_S": "20.0",
+            }
+        )
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("claim_agent.vision.monotonic", side_effect=fake_monotonic),
+            patch("claim_agent.vision.sleep", side_effect=fake_sleep),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=slow_first_call,
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            self.assertEqual(vision_rpm_for_model("gemini-3.1-flash-lite"), 12.0)
+            self.assertEqual(vision_rpm_for_model("gemini-3.6-flash"), 4.0)
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [(100, 100, 200, 400)])
+            self._upload(client, base, 1, img2, [(300, 100, 400, 400)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=2)).isoformat(),
+                    "duration_s": 2.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            # Must NOT fire a doomed 5s tail request on frame 2 once remaining budget < 8s.
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(rec["books"]), 1)
+            self.assertTrue(any("Skipped" in r["reason"] for r in rec["review_queue"]))
+
+    def test_capture_prewarm_populates_cache_and_reconcile_reuses_it(self):
+        img = solid_book_image(800, 600, "PrewarmBook")
+        payload = json.dumps(
+            {
+                "books": [
+                    {
+                        "box_2d": [150, 100, 800, 300],
+                        "title": "Deep Work",
+                        "author": "Cal Newport",
+                        "verbatim_text": "Deep Work Cal Newport",
+                        "status": "identified",
+                    }
+                ],
+                "items": [],
+            }
+        )
+        vision_calls = 0
+
+        def counting_vision(_data, *, model, api_key, timeout_s):
+            nonlocal vision_calls
+            vision_calls += 1
+            return payload, {}
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env.update(
+            {
+                "GOOGLE_API_KEY": "test-key",
+                "GEMINI_VISION_MODEL": "gemini-3.1-flash-lite",
+                "GEMINI_VISION_RPM": "60",
+                "GEMINI_VISION_PREWARM": "true",
+            }
+        )
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=counting_vision,
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img, [(100, 100, 200, 400)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=1)).isoformat(),
+                    "duration_s": 1.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(vision_calls, 1)
+            self.assertEqual(rec["books"][0]["title"], "Deep Work")

@@ -1,7 +1,17 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Recovered sweep `e3a14703` (`D-026`): fixed dominant-axis Pass-2 shelf ordering & minority-outlier pruning (`14` confirmed physical books for `14` GT books, `0` duplicates), separated `duplicate_candidates_excluded` from confirmed `Totals.book_count`, added English/availability/author filtering on Bookscape/Bookchor + SQLite `offer_cache` (`IN`/`INR`, condition, freshness TTL), verified `e3a14703` offline replay (`14` books, `11` identified, `3` unidentified, `0` duplicates, `INR 1926.00` verified replacement, `33.86 s` total).
+**Status:** Diagnosed `ee98d410` `>3 min` post-sweep critical path and hardened latency under `< 120 s` (`D-027`): switched runtime config to `gemini-3.1-flash-lite` primary, model-aware `12.0 RPM` (`5 s` spacing) with automatic `4.0 RPM` cap on non-lite fallback, `concurrency=2`, `35 s` request timeout, `85 s` hard Vision deadline, `< 8 s` tail guard preventing `HTTP 400`, and opt-in background capture prewarm (`GEMINI_VISION_PREWARM=true`). Verified `0`-quota cached `ee98d410` local replay in `16.056 s` + full test suite.
+
+## Sweep `ee98d410` post-sweep latency audit & `< 120 s` hardening (`D-027`)
+
+1. **Exact measured timings on `ee98d410-4ce7-4f5b-806e-624f1fee69d4` (`39` frames, `160.767 s` capture):**
+   - Total post-sweep live time: **`~184–188 s`** (`> 3 min`, pushing session total `~346 s` near `6 min` recording cap).
+   - **Critical path (`~91%`, `~166–168 s` inside `/reconcile`):** primary `gemini-3.6-flash` hit `429` (`~1–2 s`), `load_bytes` `0.850 s`, `select_representative_frames` (`6/39`) `1.356 s`, then `gemini-3.1-flash-lite` ran **serially (`concurrency=1`) at `4.0 RPM` (`15 s` interval)** under a `50 s` timeout and `160 s` deadline. `F00` (`7.026 s`), `F09` (`504` + retry `29.655 s` = `85.61 s` gap), and `F16` (`504` + retry `3.860 s` = `54.16 s` gap) left `< 9 s`; `F22` then sent a clamped `~2 s` request (`ClientError HTTP 400`), skipping `F28` and `F38`.
+   - **Downstream stages (`~24.9 s` live / `9.16 s` cached local):** local reconciliation `~4.69 s`, `/identify` `0.007 s`, `/price` **`15.741 s` live** (`6.871 s` cached), `/detect-items` `2.009 s`, `/price-items` `0.046 s`, `/packet` `0.111 s`, `/summary` `0.104 s`.
+2. **Fixes applied (`claim_agent/vision.py`, `api.py`, `.env`, `.env.example`, `tests/test_vision.py`):**
+   - Added `vision_rpm_for_model` (`12.0 RPM` for Flash-Lite vs automatic `4.0 RPM` cap on heavier fallback models), thread-safe `state_lock` writes for `concurrency=2`, an `8.0 s` minimum viable deadline guard preventing doomed tail `HTTP 400` calls, and bounded background `schedule_capture_prewarm` (`GEMINI_VISION_PREWARM=true`, max `3` sharp frames `>= 35 s` apart, deduplicated against `_PREWARM_FUTURES`).
+   - Updated `.env` and `.env.example` to `gemini-3.1-flash-lite` primary, `gemini-3.5-flash-lite,gemini-3.6-flash` fallback, `concurrency=2`, `12 RPM`, `35 s` timeout, and `85 s` Vision deadline (**typical projected live post-sweep latency `~48–65 s`, `< 112 s` bounded worst-case**).
 
 ## Sweep `e3a14703` reconciliation, duplicate count separation, and verified pricing (`D-026`)
 
