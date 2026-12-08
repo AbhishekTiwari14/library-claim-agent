@@ -1,7 +1,15 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Final submission freeze candidate (`D-024`): intra-frame & cross-frame duplicate suppression, unaligned cross-frame duplicate exclusion from financial totals (`claim_agent/models.py`, `vision.py`, `reconciliation.py`, `pricing.py`, `packet.py`), and SIFT/item CPU latency reductions (`claim_agent/alignment.py`, `items.py`). Cached `d5579853` replay runs end-to-end in `33.688 s` (`13` physical books, `0` duplicates, `0` FPs, `INR 1254.00` new / `INR 116.00` used). Full `unittest` suite passes (`84` tests in `140.503 s`), along with Ruff (`36` files), mypy (`0` issues in `36` source files), and `node --check claim_agent/static/sweep.js`.
+**Status:** Final submission freeze + reviewer onboarding audit complete. Fresh-clone Windows setup verified end-to-end in ~`4.3 min` (`git clone` `1.6 s`, `.venv` `36.6 s`, `pip install` `205.3 s`, YOLOv10n download/SHA-256 `3.1 s`, empty-DB startup `4.7–9.4 s`), zero committed secrets/user paths/personal captures, `84/84` `unittest` tests (`140.503 s`), Ruff (`36` files), mypy (`0` issues), and cached `d5579853` replay (`33.688 s`, `13` books, `0` duplicates, `0` FPs, `INR 1254.00` new / `INR 116.00` used).
+
+## Reviewer onboarding & reproducibility audit
+
+1. **Documentation & `.env.example` (`README.md`, `.env.example`):**
+   - Documented exact Python `3.12` (`3.12.16` tested), `git`, `curl`, optional Google AI Studio key, optional Tesseract `eng` OCR fallback, YOLOv10n ONNX weights (`SHA-256 a77dd863933f184a19e84361c64b788228a7c7dacc2c78939239a96ad3efca3b`), Windows setup (verified) vs macOS/Linux commands (untested here; avoids `--env-file` because `python-dotenv` is not in `requirements.txt`), reviewer phone HTTPS setup (`cloudflared tunnel`, `ngrok`, own Tailscale Serve, or Android USB forwarding), model quotas/thinking-budget fallback table, and troubleshooting.
+2. **Verification on fresh clone & clean DB (`git ls-files`, empty SQLite smoke check):**
+   - Audited all git-tracked files (`0` secrets, `0` personal capture files, `0` local `Users/` paths or private hostnames).
+   - Verified fresh clone install in an isolated folder (`~256 s` total before smoke test) and clean startup against an empty `LIBRARY_CLAIM_DATA` directory (`startup_s = 4.73 s`, HTTP `200`, `Cache-Control: no-store`, `POST /api/sweeps` + empty `GET /packet` `books=0`, `items=0`, `sqlite_created=True`).
 
 ## Final submission polish (`D-024` — Duplicate financial protection & `< 240 s` latency)
 

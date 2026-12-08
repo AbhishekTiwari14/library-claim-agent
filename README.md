@@ -2,13 +2,26 @@
 
 Start a sweep in your browser, confirm the country and currency, and save timestamped evidence from the camera. With a server-side Gemini key the guide can speak and take interruptions. The existing API accepts explicit unidentified-book observations and exports portable claim packets. [Synthetic M2 example](examples/m2-fixture/report.html)
 
-## Run locally
+## Quick Setup (< 15 Minutes)
 
-From the project directory on Windows with Python 3.12 and pip installed:
+### System dependencies & prerequisites
+
+- **Python:** **3.12** (tested on `Python 3.12.16`; `requirements.txt` pins Python 3.12 wheels).
+- **Tools:** `git` and `curl`.
+- **Gemini API key (optional):** Free-tier Google AI Studio key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`) for Gemini Live voice guidance and Gemini Vision recognition. Capture, storage, local YOLOv10n detection, calibration, and packet export still run with no key.
+- **Tesseract OCR (`eng` language data):** Optional when Gemini Vision is active, **required** for local offline OCR fallback ([Windows UB-Mannheim installer](https://github.com/UB-Mannheim/tesseract/wiki), macOS `brew install tesseract tesseract-lang`, Ubuntu/Debian `sudo apt-get install tesseract-ocr tesseract-ocr-eng`).
+- **Google Chrome** (desktop) and `pip install -r requirements-dev.txt` only if running browser Playwright/dev checks.
+
+### Option 1 — Windows (PowerShell) — Verified
+
+Fresh-clone installation timing measured on Windows (`Python 3.12.16`): `git clone` (`1.6 s`) + `.venv` creation (`36.6 s`) + `pip install -r requirements.txt` (`205.3 s`) + YOLOv10n download & SHA-256 check (`3.1 s`) + empty-database Uvicorn startup (`4.7–9.4 s`) ≈ **~4.3 minutes total**.
 
 ```powershell
+git clone <repo-url>
+cd LibraryClaimAgent
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+
 New-Item -ItemType Directory -Force models | Out-Null
 curl.exe -fLsS https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx -o models/yolov10n.onnx
 if ($LASTEXITCODE -ne 0) { throw 'YOLO weights download failed' }
@@ -16,40 +29,74 @@ $weightsSha = (Get-FileHash models/yolov10n.onnx -Algorithm SHA256).Hash
 if ($weightsSha -ne 'a77dd863933f184a19e84361c64b788228a7c7dacc2c78939239a96ad3efca3b') {
     throw 'Unexpected YOLO weights checksum'
 }
+
+Copy-Item .env.example .env
+# Optional: edit .env to set GOOGLE_API_KEY=<your-key> (or export $env:GOOGLE_API_KEY before launch)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgent.ps1
 ```
 
-Open the [sweep screen](http://localhost:8000/) or [interactive API](http://localhost:8000/docs). FastAPI serves the page, uploads and voice WebSocket on port 8000. SQLite metadata and original uploads live in `data/` by default. To use a different directory, set `$env:LIBRARY_CLAIM_DATA` before starting the server.
+If `py -3.12` cannot find Python, invoke the Python 3.12 executable by its full path to create `.venv`.
 
-If `py -3.12` cannot find Python, invoke the Python 3.12 executable by its full path to create the virtual environment. Browser capture can run with the blank settings in [.env.example](.env.example). Its Gemini settings are optional and the Windows launcher can read them from a local `.env` file.
+### Option 2 — macOS / Linux (bash / zsh) — Untested Here
 
-### Optional live voice and Gemini Vision recognition
+These standard POSIX equivalents mirror the verified Windows flow but have **not been executed directly in this Windows-hosted audit**:
 
-In the PowerShell window used to launch Uvicorn, enter a Gemini API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). This prompt masks the key. Live voice defaults to `gemini-3.8-live` via `GEMINI_LIVE_MODEL`. Multimodal book and non-book recognition defaults to `gemini-3.6-flash` via `GEMINI_VISION_MODEL` (independent of `GEMINI_LIVE_MODEL`), with bounded quota/timeout fallback to `gemini-3.5-flash` via `GEMINI_VISION_FALLBACK_MODEL`, configurable `GEMINI_VISION_MAX_FRAMES` (default `6`), `GEMINI_VISION_CONCURRENCY` (default `1`), `GEMINI_VISION_RPM` (default `4.0`, spacing requests including retries by at least `15` seconds per model for the `5` RPM free tier), and `GEMINI_VISION_ENABLED` (`0`/`false` to force local fallback). Pricing lookups run with bounded concurrency (`PRICING_CONCURRENCY=3`, `PRICING_PER_ITEM_TIMEOUT_S=20`, `PRICING_DEADLINE_S=90`, `PRICING_HOST_MIN_INTERVAL_S=0.2`). Restart the server after changing these settings.
+```bash
+git clone <repo-url>
+cd LibraryClaimAgent
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 
-When a free-tier Gemini API key is used, avoid sending frames containing people or personal documents; Google's free-tier terms permit human review and model-improvement use of submitted inputs and outputs. Responses are cached in SQLite (`vision_cache`) by image SHA-256, model ID, and prompt schema version so unchanged replays do not reuse API quota. When Gemini Vision is disabled, unkeyed, quota-limited (`429`), or fails, reconciliation explicitly falls back to YOLOv10n and Tesseract OCR.
+mkdir -p models
+curl -fLsS https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx -o models/yolov10n.onnx
+# Verify checksum (a77dd863933f184a19e84361c64b788228a7c7dacc2c78939239a96ad3efca3b):
+sha256sum models/yolov10n.onnx || shasum -a 256 models/yolov10n.onnx
 
-```powershell
-$env:GOOGLE_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Gemini API key' -AsSecureString)).Password
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-LibraryClaimAgent.ps1
+cp .env.example .env
+# Optional: edit .env to set GOOGLE_API_KEY=<your-key>
+set -a && source .env && set +a
+.venv/bin/python -m uvicorn claim_agent.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
+
+> [!NOTE]
+> Do **not** pass `--env-file .env` to `uvicorn` unless `python-dotenv` is installed manually (`python-dotenv` is not in `requirements.txt`). Exporting `.env` via `Start-LibraryClaimAgent.ps1` (Windows) or `set -a && source .env && set +a` (macOS/Linux) needs zero extra packages.
+
+Open the [sweep screen](http://localhost:8000/) or [interactive API](http://localhost:8000/docs). FastAPI creates an **empty SQLite database** at `data/claims.sqlite3` automatically on first run (`LIBRARY_CLAIM_DATA` overrides `data/`), with zero preloaded fixtures or seed captures.
+
+### Gemini models, free-tier quotas, and fallback behavior
+
+| Role | Configured Default | Free-Tier Quota & Latency Behavior |
+| --- | --- | --- |
+| Primary Vision (`GEMINI_VISION_MODEL`) | `gemini-3.6-flash` | `5` RPM / `20` RPD free tier; app enforces `4.0` RPM (`>= 15 s` between calls), `50 s` per-request timeout, `160 s` deadline, `6` representative frames, and `ThinkingLevel.MINIMAL` to prevent `>60 s` timeouts. |
+| Bounded Vision Fallback (`GEMINI_VISION_FALLBACK_MODEL`) | `gemini-3.5-flash` | Single bounded hop per sweep on HTTP `429`, consecutive `ReadTimeout`/`503`/`504`, or `401`/`403`/`404`; runs with `thinking_budget=0`. Preserves completed/cached primary frames. |
+| Live Voice Guide (`GEMINI_LIVE_MODEL`) | `gemini-3.8-live` | WebSocket `16 kHz` in / `24 kHz` out (`en-US` `SpeechConfig`) + throttled `<= 768 px` JPEG context frames. Independent of Vision model. |
+| Local Fallback | `YOLOv10n` + `Tesseract OCR` | Automatic whenever Vision is unkeyed, disabled (`GEMINI_VISION_ENABLED=false`), or both Gemini models fail; non-book fallback samples up to `8` frames. Partial/fallback runs explicitly show **Incomplete assessment** and spoken/packet warnings. |
+
+Note: Deprecated `gemini-2.5-flash` and `gemini-2.0-flash` return HTTP `404` on current free-tier API keys, and `gemini-3.8-flash` rejects `ThinkingLevel.MINIMAL` (`400`) and frequently times out under `LOW` on dense shelf images. Responses are cached in SQLite `vision_cache` by `(sha256, model, prompt_version)` so retries/replays do not re-spend quota. Avoid sending frames with people or personal documents on free-tier keys. Pricing runs with bounded concurrency (`PRICING_CONCURRENCY=3`, `PRICING_PER_ITEM_TIMEOUT_S=20`, `PRICING_DEADLINE_S=90`, `PRICING_HOST_MIN_INTERVAL_S=0.2`). Restart the server after editing `.env`.
+
+### Accessing the app from a phone over HTTPS (reviewer setup)
+
+Mobile browsers block camera (`getUserMedia`) and microphone access on plain HTTP LAN IP URLs (such as `http://192.168.1.x:8000`). Use **HTTPS** or **USB `localhost` forwarding** pointing at your local server on port `8000` (nothing connects to the author's machine or network):
+
+1. **Quick Public HTTPS Tunnel (easiest, works on iOS Safari & Android Chrome):**
+   - **Cloudflare Quick Tunnel (no account needed):** Keep Uvicorn running on `127.0.0.1:8000`, then in a second terminal run `cloudflared tunnel --url http://127.0.0.1:8000` and open the printed `https://*.trycloudflare.com` URL on your phone (supports `wss://` Live voice). Stop `cloudflared` when finished.
+   - **Alternative (`ngrok`):** Run `ngrok http 8000` and open the printed `https://` forwarding URL.
+   - **Alternative (your own Tailscale tailnet):** With Tailscale installed on both laptop and phone, run `tailscale serve 8000` and open your own tailnet HTTPS URL.
+2. **Android Chrome over USB (`http://localhost:8000/`):**
+   - Enable USB debugging on the Android phone, connect via USB, open desktop Chrome `chrome://inspect/#devices` → **Discover USB devices** → **Port forwarding** (`8000` → `127.0.0.1:8000`), or run `adb reverse tcp:8000 tcp:8000`, and open **`http://localhost:8000/`** on the phone.
+
+### Troubleshooting
+
+- **Camera permissions denied / unavailable:** Confirm the phone URL starts with `https://` (or `http://localhost:8000` over USB), verify camera access is allowed for the browser in mobile OS settings, and ensure no other camera app holds the lens. Use **Retry upload** if an upload fails on weak Wi-Fi.
+- **Microphone permissions denied or Live guide stays unavailable:** Live voice is optional—camera capture continues and alerts you cleanly if voice cannot connect. Check that `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) is exported in the server environment, microphone permission is granted over `https://`/`localhost`, and press **Play spoken summary** on Screen 4 if mobile autoplay audio is blocked (written summary stays visible).
+- **Gemini API errors (`429`, `504`, `ReadTimeout`, `400/404`):** Free-tier keys enforce `5 RPM` / `20 RPD`. If quota or timeouts occur mid-sweep, saved frames stay intact: Wait `60 s` (or check daily RPD quota in Google AI Studio) and press **Retry reconciliation**—completed frames reuse `vision_cache` without double-spending quota, or if `GEMINI_VISION_ENABLED=false` is set, local YOLOv10n fallback runs offline.
+- **Mobile connectivity or stale browser scripts:** The server sets `Cache-Control: no-store` on HTML/JS/CSS assets; after restarting Uvicorn, pull-to-refresh the mobile page, confirm the tunnel/USB forward is active, and verify desktop `http://127.0.0.1:8000/` returns HTTP `200`.
 
 **Start sweep** requests the rear-facing camera and microphone independently. With voice connected, the guide receives microphone audio, greets the user and answers spoken questions. Evidence images stay on the M2 path. When voice is unavailable, the screen gives a reason, releases the microphone and continues camera capture.
 
 The first frame is taken when the preview is playing. By default the next is scheduled four seconds after acknowledgement. When analysis flags a clearly blurred view, the guide asks you to hold the camera steady and schedules a follow-up in 2.5 seconds. The screen shows the request if voice is unavailable. Both frames are saved and analyzed. The canvas uses the stream's actual pixel dimensions, including after a change of orientation. Each acknowledged frame has a size and link. A failed upload offers **Retry upload** with the same bytes, timestamp and ID. **End sweep** releases media, waits for the current upload, then records the capture duration. If ending fails, the screen offers **Retry end sweep**. A frame upload creates zero books.
 
 With voice connected, say **“exclude the book on the left”** or **“exclude book number two”** using the numbers on the current analyzed view. The guide asks for a number when position is ambiguous. Say **“confirm exclusion”** within 30 seconds to record it, or **“cancel exclusion”** to clear the request. The visible observation disappears after confirmation. Reconciliation removes the corresponding physical book when the selected evidence links to one track. The ZIP retains the selected frame and box with the confirmation. An unresolved link is flagged for review. Raw voice transcripts are used in memory for the supported phrases.
-
-### Android Chrome over USB
-
-1. Start the Windows server on port 8000. On the Android phone enable Developer options and USB debugging, unlock it and connect it with a data-capable USB cable. Open Chrome on the phone and accept its USB debugging authorization prompt when it appears.
-2. In Windows Chrome open `chrome://inspect/#devices` and enable **Discover USB devices**. Once the handset appears, select **Port forwarding** and enable forwarding.
-3. Enter **8000** for the device port and **127.0.0.1:8000** for the computer address. Select **Done**. On the phone open **http://localhost:8000/** in Chrome and press **Start sweep**. Allow camera and microphone when prompted. [Chrome USB forwarding instructions](https://developer.chrome.com/docs/devtools/remote-debugging/local-server)
-4. For the handset check, open an acknowledged frame and inspect its dimensions. With the key configured, interrupt the spoken greeting with “Which part of the room should I show after the shelves?” Listen for queued speech to stop and for an answer to that question. End the sweep and open its packet to check the frame references and review queue.
-
-### Android Chrome over private HTTPS
-
-With both devices on the same Tailscale network, leave Uvicorn on loopback. On Windows start Tailscale Serve from a separate terminal with `tailscale serve 8000` (or use `'C:\Program Files\Tailscale\tailscale.exe'` with PowerShell's call operator `&`). If the CLI requests HTTPS approval, follow the URL it prints and rerun the command when prompted. Open the HTTPS URL printed by Serve in Android Chrome. The voice socket uses the same host with `wss://`. Tailscale Serve is tailnet-only. See [SESSION_HANDOFF.md](SESSION_HANDOFF.md) for local verification notes.
 
 ## From frame to export
 
