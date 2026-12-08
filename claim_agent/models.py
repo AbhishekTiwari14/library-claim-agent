@@ -68,7 +68,7 @@ class SpineReading(FrameBookBox):
     read_bbox_xyxy: tuple[int, int, int, int]
     rotation_degrees: Literal[0, 90, 270]
     raw_text: str | None
-    engine: Literal["Tesseract", "Gemini Vision"] = "Tesseract"
+    engine: Literal["Tesseract", "Gemini Vision", "Gemini Live"] = "Tesseract"
     uncertainty_reason: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -359,6 +359,19 @@ class Valuation(Reconciliation):
     processing_ms: float
 
 
+class LiveObservation(BaseModel):
+    id: UUID
+    frame_id: UUID
+    frame_ref: str
+    observed_at: AwareDatetime
+    model: str
+    title: str | None = None
+    author: str | None = None
+    verbatim_text: str | None = None
+    bbox_xyxy: tuple[int, int, int, int] | None = None
+    uncertainty: str | None = None
+
+
 class Packet(BaseModel):
     sweep: Sweep
     room: Room
@@ -369,4 +382,7 @@ class Packet(BaseModel):
     frames: list[Frame]
     book_exclusions: list[BookExclusion] = Field(
         default_factory=list, exclude_if=lambda exclusions: not exclusions
+    )
+    live_observations: list[LiveObservation] = Field(
+        default_factory=list, exclude_if=lambda value: not value
     )

@@ -21,6 +21,54 @@ from .models import BookExclusion, Frame, FrameBookBox
 from .packet import final_summary
 from .reconciliation import live_excluded_boxes
 from .storage import Storage
+from .vision import norm_box_to_pixels
+
+RECORD_OBSERVATION_TOOL = types.Tool(
+    function_declarations=[
+        types.FunctionDeclaration(
+            name="record_observation",
+            description=(
+                "Silently record a visually readable book spotted in a saved camera frame snapshot. "
+                "Always pass the exact saved_frame_id UUID provided with that snapshot."
+            ),
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "frame_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="Exact saved_frame_id UUID from the frame snapshot text.",
+                    ),
+                    "title": types.Schema(
+                        type=types.Type.STRING,
+                        description="Clearly readable book title, or empty if unreadable.",
+                    ),
+                    "author": types.Schema(
+                        type=types.Type.STRING,
+                        description="Author name only if clearly visible on the book.",
+                    ),
+                    "verbatim_text": types.Schema(
+                        type=types.Type.STRING,
+                        description="Verbatim text copied directly from the visible spine or cover.",
+                    ),
+                    "bbox_2d": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.INTEGER),
+                        description=(
+                            "Optional [ymin, xmin, ymax, xmax] normalized 0..1000 bounding box "
+                            "only when reliably clear; omit if uncertain."
+                        ),
+                    ),
+                    "uncertainty": types.Schema(
+                        type=types.Type.STRING,
+                        description="Note any crop, blur, glare, or unreadable portions.",
+                    ),
+                },
+                required=["frame_id"],
+            ),
+        )
+    ]
+)
 
 
 @asynccontextmanager
@@ -39,7 +87,10 @@ async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
             "Always speak and respond exclusively in English unless the user explicitly asks to switch languages. "
             "Never switch to Spanish or any other language on background noise or unclear speech. "
             "You guide a spoken home library sweep. Answer the speaker's actual question briefly. "
-            "You receive microphone audio plus silent periodic camera frame snapshots and local frame quality and provisional book-box telemetry. "
+            "You receive microphone audio plus silent periodic camera frame snapshots labeled with saved_frame_id and local telemetry. "
+            "Whenever legible book spines or covers are clearly readable in a camera snapshot, silently call record_observation "
+            "with that snapshot's exact saved_frame_id, copying verbatim_text and setting author or bbox_2d only when clearly visible and reliable. "
+            "Never invent frame_id values or associate an observation with a newer frame than where you read it, and do not speak unprompted after calling record_observation. "
             "When asked whether the camera is zoomed in enough, sharp enough, or showing books clearly, "
             "answer directly and honestly from the most recent camera frame and telemetry (mention blur, distance, small spine pixel size, or glare if visible). "
             "Never invent unreadable titles, guess ISBNs or prices, or claim books are identified unless clearly readable in the image; "
@@ -51,6 +102,7 @@ async def open_session(key: str) -> AsyncIterator[live.AsyncSession]:
         realtime_input_config=types.RealtimeInputConfig(
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
         ),
+        tools=[RECORD_OBSERVATION_TOOL],
     )
     model = os.environ.get("GEMINI_LIVE_MODEL") or "gemini-3.8-live"
     async with (
@@ -96,6 +148,79 @@ class VoiceGuide:
         self.last_recapture = -60.0
         self.last_visual_at = -60.0
         self.send_lock = asyncio.Lock()
+        self.live_model = os.environ.get("GEMINI_LIVE_MODEL") or "gemini-3.8-live"
+
+    async def handle_tool_call(
+        self, fn_call: types.FunctionCall
+    ) -> types.FunctionResponse:
+        name = fn_call.name or ""
+        if name != "record_observation":
+            return types.FunctionResponse(
+                id=fn_call.id,
+                name=name,
+                response={"accepted": False, "error": "Unsupported tool."},
+                scheduling=types.FunctionResponseScheduling.SILENT,
+            )
+        args = fn_call.args or {}
+        if not isinstance(args, dict):
+            args = {}
+        try:
+            frame_id = UUID(str(args.get("frame_id", "")).strip())
+        except (ValueError, TypeError, AttributeError):
+            return types.FunctionResponse(
+                id=fn_call.id,
+                name=name,
+                response={"accepted": False, "error": "Invalid or missing frame_id."},
+                scheduling=types.FunctionResponseScheduling.SILENT,
+            )
+
+        def _save() -> tuple[bool, str | None]:
+            with self.store.connection() as db:
+                frame = self.store.find_frame_by_id(db, self.sweep_id, frame_id)
+            if frame is None:
+                return False, "Unknown frame_id for this sweep."
+            raw_bbox = args.get("bbox_2d")
+            bbox_xyxy = (
+                norm_box_to_pixels(raw_bbox, frame.width_px, frame.height_px)
+                if isinstance(raw_bbox, list) and len(raw_bbox) == 4
+                else None
+            )
+            saved = self.store.save_live_observation(
+                self.sweep_id,
+                frame_id,
+                model=self.live_model,
+                title=args.get("title") if isinstance(args.get("title"), str) else None,
+                author=(
+                    args.get("author") if isinstance(args.get("author"), str) else None
+                ),
+                verbatim_text=(
+                    args.get("verbatim_text")
+                    if isinstance(args.get("verbatim_text"), str)
+                    else None
+                ),
+                bbox_xyxy=bbox_xyxy,
+                uncertainty=(
+                    args.get("uncertainty")
+                    if isinstance(args.get("uncertainty"), str)
+                    else None
+                ),
+            )
+            if saved is None:
+                return False, "Missing readable title/verbatim_text or closed sweep."
+            return True, str(saved.id)
+
+        accepted, detail = await asyncio.to_thread(_save)
+        payload = (
+            {"accepted": True, "observation_id": detail}
+            if accepted
+            else {"accepted": False, "error": detail}
+        )
+        return types.FunctionResponse(
+            id=fn_call.id,
+            name=name,
+            response=payload,
+            scheduling=types.FunctionResponseScheduling.SILENT,
+        )
 
     async def prompt(
         self,
@@ -163,7 +288,8 @@ class VoiceGuide:
         brightness = float(quality.get("brightness") or 0.0)
         return (
             "Silent live camera frame update (do not speak unprompted until the user asks): "
-            f"frame={frame.get('frame_ref')}, size={frame.get('width_px')}x{frame.get('height_px')}, "
+            f"saved_frame_id={frame.get('id')}, frame={frame.get('frame_ref')}, "
+            f"size={frame.get('width_px')}x{frame.get('height_px')}, "
             f"blurred={blurred}, sharpness={sharpness:.1f}, brightness={brightness:.1f}, "
             f"provisional_books={len(active_boxes)}{size_note}."
         )
@@ -284,6 +410,14 @@ async def receive_voice(
     unfinished = False
     while True:
         async for message in session.receive():
+            if message.tool_call and message.tool_call.function_calls:
+                responses = [
+                    await guide.handle_tool_call(fn_call)
+                    for fn_call in message.tool_call.function_calls
+                ]
+                if hasattr(session, "send_tool_response"):
+                    async with guide.send_lock:
+                        await session.send_tool_response(function_responses=responses)
             content = message.server_content
             if content is None:
                 continue

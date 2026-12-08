@@ -2503,3 +2503,125 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             self.assertEqual(titles, {"Deep Work", "Clean Code", "The Alchemist"})
             # Proven model recovered without tripping fallback!
             self.assertTrue(all(m == "gemini-3.1-flash-lite" for m in calls))
+
+    def test_select_representative_frames_filters_dead_frames_and_boosts_live_preferred(
+        self,
+    ):
+        img = solid_book_image(800, 600)
+        black = _make_frame(0, ref="frames/black.jpg", width=800, height=600)
+        plain = _make_frame(1, ref="frames/plain.jpg", width=800, height=600)
+        live_picked = _make_frame(2, ref="frames/live.jpg", width=800, height=600)
+        other = _make_frame(3, ref="frames/other.jpg", width=800, height=600)
+        items = [
+            (
+                black,
+                {"quality": {"blurred": False, "sharpness": 0.0}, "books": []},
+                img,
+            ),
+            (
+                plain,
+                {
+                    "quality": {"blurred": False, "sharpness": 900.0},
+                    "books": [{"bbox_xyxy": LEFT}],
+                },
+                img,
+            ),
+            (
+                live_picked,
+                {
+                    "quality": {"blurred": False, "sharpness": 700.0},
+                    "books": [{"bbox_xyxy": LEFT}],
+                },
+                img,
+            ),
+            (
+                other,
+                {
+                    "quality": {"blurred": False, "sharpness": 800.0},
+                    "books": [{"bbox_xyxy": RIGHT}],
+                },
+                img,
+            ),
+        ]
+        selected = select_representative_frames(
+            items, budget=2, preferred_frame_ids={live_picked.id}
+        )
+        selected_ids = {f.id for f, _, _ in selected}
+        self.assertNotIn(black.id, selected_ids)
+        self.assertIn(live_picked.id, selected_ids)
+
+    def test_partial_unidentified_duplicate_does_not_poison_identified_work(self):
+        img1 = solid_book_image(800, 600, "PARTIAL")
+        img2 = solid_book_image(800, 600, "FULL")
+        payloads = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [100, 880, 900, 995],
+                            "title": "Comparative Politics : Issue and",
+                            "author": None,
+                            "publisher": None,
+                            "edition": None,
+                            "isbn": None,
+                            "verbatim_text": "Comparative Politics : Issue and",
+                            "status": "unidentified",
+                            "uncertainty_reason": "Partial spine edge visible.",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [100, 120, 900, 320],
+                            "title": "Comparative Politics : issues and trends",
+                            "author": None,
+                            "publisher": None,
+                            "edition": None,
+                            "isbn": None,
+                            "verbatim_text": "Comparative Politics : issues and trends",
+                            "status": "identified",
+                            "uncertainty_reason": None,
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (payloads[data], {}),
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [(700, 60, 795, 540)])
+            self._upload(client, base, 1, img2, [(96, 60, 256, 540)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            client.post(base + "/reconcile").raise_for_status()
+            pkt = client.get(base + "/packet").raise_for_status().json()
+            self.assertEqual(pkt["totals"]["book_count"], 1)
+            self.assertEqual(pkt["totals"]["books_identified"], 1)
+            self.assertEqual(pkt["totals"]["books_unidentified"], 0)
+            self.assertEqual(pkt["totals"]["duplicate_candidates_excluded"], 1)
+            identified = [
+                b for b in pkt["books"] if not b.get("duplicate_review_excluded")
+            ]
+            self.assertEqual(
+                [b["title"] for b in identified],
+                ["Comparative Politics : issues and trends"],
+            )

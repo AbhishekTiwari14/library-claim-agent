@@ -1,7 +1,15 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Audited sweep `036ae9be` (`1/6` Vision frames, `12/14` books, `8` titles) (`D-028`): fixed `HTTP 400 INVALID_ARGUMENT` bugs in `_thinking_config()` (`gemini-3.5-flash-lite` -> `MINIMAL`, `gemini-3.7-flash` -> `thinking_budget=0`), hardened `503` transient spike resilience, removed the `600.0` sharpness cap in `_frame_clarity_score()`, and benchmarked live `gemini-3.5-flash-lite` (`6.67 s` on `F09` while `3.1-flash-lite` returned `HTTP 504`), promoting `gemini-3.5-flash-lite` to primary in `.env` / `.env.example` (`gemini-3.1-flash-lite,gemini-3.7-flash,gemini-3.8-flash` fallback, `10 RPM`, `concurrency=2`, `PREWARM=false`). `93/93` unit tests passed.
+**Status:** Audited sweep `9e29d1db` (`D-029`): resolved frame-selection coverage gaps, unidentified partial duplicate inflation, wrongly held adjacent spines, and double-exclusion in `reconciliation.py`; integrated Gemini Live `Behavior.NON_BLOCKING` `record_observation` tool calling with strict saved `frame_id` validation, SQLite `live_observations` persistence, and conservative post-sweep corroboration (`Packet.live_observations`).
+
+## Sweep `9e29d1db` coverage/reconciliation fixes & Live `record_observation` (`D-029`)
+
+1. **Sweep `9e29d1db` (`68` frames, `9` -> `15` confirmed books, `8/8` Vision frames in `53.23 s`):**
+   - Contact-sheet (`contact_9e29d1db.jpg`) and `vision_cache` audit showed Bucket 1 (`1d259ffe`) starved flat-stack close-up `#14` (`18888348`), `85fbf7ba` hit `503` at `err_limit=4`, `620c89ec` (`raw_text="eleven minutes"`, `title=None`) skipped duplicate flagging, `575a246a` (`3c59f618` left thin blue spine) was held via same-frame affine neighbor projection, and a partial `unidentified` match poisoned `seen_named`.
+   - Fixed `_frame_clarity_score` / `select_representative_frames` (`GEMINI_VISION_MAX_FRAMES=8` in `.env`/`.env.example`, dead-frame `sharpness > 1.0` filter, balanced YOLO/sharpness scaling, `preferred_frame_ids` boost from live observations, `503` `err_limit = 3`), guarded wide-view holds against same-frame co-observations (`< 1.25x`), excluded partial `unidentified` title duplicates without poisoning `seen_named`, and verified isolated `9e29d1db` replay (`data/claims.sqlite3` baseline untouched) recovered `8/8` frames cleanly (`15` confirmed books + `3` duplicate candidates excluded, `53.23 s` reconcile).
+2. **Gemini Live `record_observation` (`claim_agent/models.py`, `storage.py`, `voice.py`, `reconciliation.py`):**
+   - Snapshot telemetry now includes explicit `saved_frame_id=<uuid>`; `open_session` registers `record_observation` (`Behavior.NON_BLOCKING`, `FunctionResponseScheduling.SILENT`); `VoiceGuide.handle_tool_call` validates `frame_id` against the current sweep, rejects unknown/closed/stale IDs (never attributing delayed calls to the latest frame), persists to SQLite `live_observations`, corroborates/enriches tracks conservatively during reconciliation without inventing boxes, and routes unlocalized/ambiguous calls to `review_queue` while exporting `Packet.live_observations`.
 
 ## Sweep `036ae9be` `5/6` failure audit, `thinking_config` fix, and `503` resilience (`D-028`)
 

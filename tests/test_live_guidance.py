@@ -6,20 +6,26 @@ import os
 import unittest
 from base64 import b64encode
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
 from zipfile import ZipFile
 
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFilter
 from playwright.sync_api import expect, sync_playwright
-from test_evidence import live_server
+from test_evidence import SWEEP, live_server
 
 from claim_agent.api import create_app
 from claim_agent.detection import frame_quality
+from claim_agent.models import CaptureEnd, Frame, SweepInput
+from claim_agent.reconciliation import reconcile_sweep
+from claim_agent.storage import Storage
+from claim_agent.voice import VoiceGuide, open_session
 
 BOXES = [
     [42, 70, 90, 178],
@@ -281,3 +287,200 @@ class LiveGuidanceTest(unittest.TestCase):
                     )
                 )
             browser.close()
+
+
+class _FakeSocket:
+    def __init__(self):
+        self.sent_json = []
+
+    async def send_json(self, data):
+        self.sent_json.append(data)
+
+
+class _DummySession:
+    pass
+
+
+class LiveObservationToolTest(unittest.TestCase):
+    def test_open_session_declares_non_blocking_record_observation(self):
+        captured = {}
+
+        class _FakeAio:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            @property
+            def live(self):
+                return self
+
+            @asynccontextmanager
+            async def connect(self, *, model, config):
+                captured["model"] = model
+                captured["config"] = config
+                yield _DummySession()
+
+        class _FakeClient:
+            def __init__(self):
+                self.aio = _FakeAio()
+
+        async def _probe():
+            with patch("claim_agent.voice.genai.Client", return_value=_FakeClient()):
+                async with open_session("fake-key"):
+                    pass
+
+        asyncio.run(_probe())
+        decls = captured["config"].tools[0].function_declarations
+        self.assertEqual(len(decls), 1)
+        self.assertEqual(decls[0].name, "record_observation")
+        self.assertEqual(decls[0].behavior, types.Behavior.NON_BLOCKING)
+
+    def test_record_observation_validates_frame_id_persists_and_reconciles(self):
+        _, sharp = desk_views()
+        with TemporaryDirectory() as tmp:
+            store = Storage(Path(tmp))
+            sweep = store.create_sweep(SweepInput(**SWEEP))
+            f1_id = uuid4()
+            f2_id = uuid4()
+            import hashlib
+
+            sha = hashlib.sha256(sharp).hexdigest()
+            f1 = store.save_frame(
+                sweep.id,
+                Frame(
+                    id=f1_id,
+                    frame_ref=f"frames/{f1_id}.jpg",
+                    captured_at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
+                    media_type="image/jpeg",
+                    width_px=480,
+                    height_px=320,
+                    sha256=sha,
+                ),
+                sharp,
+            )
+            f2 = store.save_frame(
+                sweep.id,
+                Frame(
+                    id=f2_id,
+                    frame_ref=f"frames/{f2_id}.jpg",
+                    captured_at=datetime(2026, 1, 1, 12, 1, tzinfo=UTC),
+                    media_type="image/jpeg",
+                    width_px=480,
+                    height_px=320,
+                    sha256=sha,
+                ),
+                sharp,
+            )
+            with store.connection(write=True) as db:
+                db.execute(
+                    "INSERT INTO frame_analysis (frame_id, result) VALUES (?, ?)",
+                    (
+                        str(f1.id),
+                        json.dumps(
+                            {
+                                "frame": f1.model_dump(mode="json"),
+                                "quality": frame_quality(sharp),
+                                "books": [
+                                    {
+                                        "bbox_xyxy": BOXES[0],
+                                        "confidence": 0.9,
+                                        "status": "unidentified",
+                                    }
+                                ],
+                                "items": [],
+                                "processing_ms": 1.0,
+                            }
+                        ),
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO frame_analysis (frame_id, result) VALUES (?, ?)",
+                    (
+                        str(f2.id),
+                        json.dumps(
+                            {
+                                "frame": f2.model_dump(mode="json"),
+                                "quality": frame_quality(sharp),
+                                "books": [],
+                                "items": [],
+                                "processing_ms": 1.0,
+                            }
+                        ),
+                    ),
+                )
+
+            guide = VoiceGuide(_FakeSocket(), _DummySession(), store, sweep.id)
+            guide.view = guide.saved_view(f2.id)
+            ctx_text = guide._frame_context_text(guide.view)
+            self.assertIn(f"saved_frame_id={f2.id}", ctx_text)
+
+            async def _exercise():
+                bad = await guide.handle_tool_call(
+                    types.FunctionCall(
+                        id="c-bad",
+                        name="record_observation",
+                        args={
+                            "frame_id": str(uuid4()),
+                            "title": "Invented Frame Book",
+                        },
+                    )
+                )
+                self.assertFalse(bad.response["accepted"])
+
+                ok_box = await guide.handle_tool_call(
+                    types.FunctionCall(
+                        id="c-f1",
+                        name="record_observation",
+                        args={
+                            "frame_id": str(f1.id),
+                            "title": "Influence",
+                            "author": "Robert Cialdini",
+                            "verbatim_text": "INFLUENCE ROBERT CIALDINI",
+                            "bbox_2d": [219, 88, 556, 188],
+                        },
+                    )
+                )
+                self.assertTrue(ok_box.response["accepted"])
+                self.assertEqual(
+                    ok_box.scheduling, types.FunctionResponseScheduling.SILENT
+                )
+
+                ok_nobox = await guide.handle_tool_call(
+                    types.FunctionCall(
+                        id="c-f2",
+                        name="record_observation",
+                        args={
+                            "frame_id": str(f2.id),
+                            "title": "The Secret",
+                            "verbatim_text": "THE SECRET",
+                            "uncertainty": "Edge cropped",
+                        },
+                    )
+                )
+                self.assertTrue(ok_nobox.response["accepted"])
+
+            asyncio.run(_exercise())
+
+            store.complete_capture(
+                sweep.id,
+                CaptureEnd(
+                    ended_at=datetime(2026, 1, 1, 12, 2, tzinfo=UTC), duration_s=5.0
+                ),
+            )
+            with patch("claim_agent.vision.vision_enabled", return_value=False):
+                rec = reconcile_sweep(store, sweep.id)
+            pkt = store.packet(sweep.id)
+            self.assertEqual(len(pkt.live_observations), 2)
+            self.assertEqual(len(rec.books), 1)
+            self.assertEqual(rec.books[0].title, "Influence")
+            self.assertEqual(rec.books[0].frame_ref, f1.frame_ref)
+            self.assertEqual(rec.books[0].observations[0].bbox_xyxy, tuple(BOXES[0]))
+            self.assertTrue(
+                any(
+                    "without a localized bounding box" in r.reason
+                    and r.frame_ref == f2.frame_ref
+                    for r in pkt.review_queue
+                )
+            )

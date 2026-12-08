@@ -857,19 +857,25 @@ def validate_frame_response(
 
 
 def _frame_clarity_score(
-    frame: Frame, analysis: dict, *, has_overlap_with_prev: bool = False
+    frame: Frame,
+    analysis: dict,
+    *,
+    has_overlap_with_prev: bool = False,
+    live_preferred: bool = False,
 ) -> float:
     quality = analysis.get("quality") or {}
     blurred = bool(quality.get("blurred"))
-    sharpness = min(float(quality.get("sharpness") or 0.0), 2000.0) * 0.35
+    sharpness = min(float(quality.get("sharpness") or 0.0), 1000.0) * 0.25
     yolo_count = len(analysis.get("books") or [])
-    score = sharpness + min(yolo_count, 12) * 35.0
+    score = sharpness + min(yolo_count, 12) * 60.0
     if not blurred:
         score += 500.0
     if yolo_count > 0:
         score += 500.0
     if has_overlap_with_prev:
         score -= 400.0
+    if live_preferred:
+        score += 250.0
     return score
 
 
@@ -899,21 +905,29 @@ def _thumb_overlaps(previous: np.ndarray, current: np.ndarray) -> bool:
 
 
 def select_representative_frames(
-    frames: Sequence[tuple[Frame, dict, bytes]], budget: int
+    frames: Sequence[tuple[Frame, dict, bytes]],
+    budget: int,
+    preferred_frame_ids: set[UUID] | None = None,
 ) -> list[tuple[Frame, dict, bytes]]:
     """Select up to `budget` sharp, temporally spread frames covering distinct views."""
     if budget <= 0 or not frames:
         return []
-    non_blurred = [
-        item for item in frames if not (item[1].get("quality") or {}).get("blurred")
+    preferred = preferred_frame_ids or set()
+    live_frames = [
+        item
+        for item in frames
+        if float((item[1].get("quality") or {}).get("sharpness") or 0.0) > 1.0
     ]
-    pool = list(non_blurred) if len(non_blurred) >= min(budget, 2) else list(frames)
+    live_pool = live_frames or list(frames)
+    non_blurred = [
+        item for item in live_pool if not (item[1].get("quality") or {}).get("blurred")
+    ]
+    pool = list(non_blurred) if len(non_blurred) >= min(budget, 2) else list(live_pool)
     if len(pool) <= budget:
         return pool
 
     total = len(pool)
     selected: list[tuple[Frame, dict, bytes]] = []
-    prev_thumb: np.ndarray | None = None
     thumb_cache: dict[UUID, np.ndarray] = {}
 
     def frame_thumb(item: tuple[Frame, dict, bytes]) -> np.ndarray:
@@ -928,21 +942,23 @@ def select_representative_frames(
         window = pool[start:end]
         if not window:
             continue
-        anchor_thumb = prev_thumb
         best = max(
             window,
             key=lambda item: _frame_clarity_score(
                 item[0],
                 item[1],
                 has_overlap_with_prev=(
-                    anchor_thumb is not None
+                    bool(selected)
                     and len(window) > 1
-                    and _thumb_overlaps(anchor_thumb, frame_thumb(item))
+                    and any(
+                        _thumb_overlaps(frame_thumb(sel), frame_thumb(item))
+                        for sel in selected
+                    )
                 ),
+                live_preferred=item[0].id in preferred,
             ),
         )
         selected.append(best)
-        prev_thumb = frame_thumb(best)
 
     return selected
 
@@ -1069,7 +1085,11 @@ def analyze_sweep_with_vision(
         (frame, analysis, store.evidence_bytes(sweep_id, frame))
         for frame, analysis in rows
     ]
-    selected = select_representative_frames(all_frames, vision_max_frames())
+    with store.connection() as db:
+        preferred_ids = {obs.frame_id for obs in store.live_observations(db, sweep_id)}
+    selected = select_representative_frames(
+        all_frames, vision_max_frames(), preferred_frame_ids=preferred_ids
+    )
     fallback_chain = list(vision_fallback_models())
     model_chain = [model_name, *fallback_chain]
     limiters: dict[str, RateLimiter] = {
@@ -1261,9 +1281,7 @@ def analyze_sweep_with_vision(
                         status_code == 503 and (perf_counter() - req_start) < 8.0
                     )
                     err_limit = (
-                        max(4, workers_count * 2)
-                        if (fast_transient and (proven or workers_count > 1))
-                        else 2
+                        3 if (fast_transient and (proven or workers_count > 1)) else 2
                     )
                     if status_code in {401, 403, 404}:
                         unavail_msg = f"Gemini Vision ({target_model}) unavailable (HTTP {status_code})."

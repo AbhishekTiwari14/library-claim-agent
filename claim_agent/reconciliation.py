@@ -753,6 +753,170 @@ def _anchor_order_matches(
     return True
 
 
+def _apply_live_observations(
+    store: Storage, sweep_id: UUID, books: list[Book], reviews: list[Review]
+) -> None:
+    """Conservatively corroborate reconciled books with persisted live tool observations."""
+    with store.connection() as db:
+        live_obs = store.live_observations(db, sweep_id)
+    if not live_obs:
+        return
+
+    for obs in live_obs:
+        obs_title = (obs.title or "").strip() or None
+        spatial_hits = (
+            [
+                idx
+                for idx, book in enumerate(books)
+                if any(
+                    b_obs.frame_ref == obs.frame_ref
+                    and iou(b_obs.bbox_xyxy, obs.bbox_xyxy) >= 0.30
+                    for b_obs in book.observations
+                )
+            ]
+            if obs.bbox_xyxy is not None
+            else []
+        )
+        title_hits = (
+            [
+                idx
+                for idx, book in enumerate(books)
+                if book.title is not None
+                and _titles_same_work(book.title, book.author, obs_title, obs.author)
+            ]
+            if obs_title is not None
+            else []
+        )
+        candidates = list(dict.fromkeys([*spatial_hits, *title_hits]))
+        if len(candidates) > 1:
+            reviews.append(
+                Review(
+                    ref_id=obs.id,
+                    reason=(
+                        f"Live observation on {obs.frame_ref} ({obs_title or obs.verbatim_text}) "
+                        "matched multiple candidate books; confirm association."
+                    ),
+                    frame_ref=obs.frame_ref,
+                )
+            )
+            continue
+        if len(candidates) == 1:
+            book = books[candidates[0]]
+            if book.status == "unidentified" and obs_title is not None:
+                book.status = "identified"
+                book.title = obs_title
+                if book.author is None and obs.author:
+                    book.author = obs.author
+                if book.spine_reading is not None:
+                    if not book.spine_reading.raw_text:
+                        book.spine_reading.raw_text = obs.verbatim_text or obs_title
+                elif obs.bbox_xyxy is not None:
+                    book.spine_reading = SpineReading(
+                        frame_ref=obs.frame_ref,
+                        bbox_xyxy=obs.bbox_xyxy,
+                        model=obs.model,
+                        read_bbox_xyxy=obs.bbox_xyxy,
+                        rotation_degrees=0,
+                        raw_text=obs.verbatim_text or obs_title,
+                        engine="Gemini Live",
+                        uncertainty_reason=obs.uncertainty,
+                        processing_ms=0.0,
+                    )
+                reviews.append(
+                    Review(
+                        ref_id=book.id,
+                        reason=(
+                            "Book identification corroborated by validated live tool observation; "
+                            "verify unverified bibliographic fields."
+                        ),
+                        evidence=book.observations[0] if book.observations else None,
+                        frame_ref=obs.frame_ref,
+                    )
+                )
+            elif (
+                book.author is None
+                and obs.author
+                and book.status == "identified"
+                and (
+                    not obs_title
+                    or _titles_same_work(book.title, None, obs_title, None)
+                )
+            ):
+                book.author = obs.author
+            continue
+
+        if obs_title is not None and obs.bbox_xyxy is not None:
+            colliding = any(
+                b_obs.frame_ref == obs.frame_ref
+                and iou(b_obs.bbox_xyxy, obs.bbox_xyxy) >= 0.40
+                for book in books
+                for b_obs in book.observations
+            )
+            if colliding:
+                reviews.append(
+                    Review(
+                        ref_id=obs.id,
+                        reason=(
+                            f"Live observation on {obs.frame_ref} ({obs_title}) overlapped an existing "
+                            "book box without matching work identity; confirm in review."
+                        ),
+                        evidence=FrameBookBox(
+                            frame_ref=obs.frame_ref,
+                            bbox_xyxy=obs.bbox_xyxy,
+                            model=obs.model,
+                        ),
+                    )
+                )
+                continue
+            ev = FrameBookBox(
+                frame_ref=obs.frame_ref,
+                bbox_xyxy=obs.bbox_xyxy,
+                model=obs.model,
+            )
+            new_book = Book(
+                id=uuid5(obs.id, "live-book"),
+                frame_ref=obs.frame_ref,
+                status="identified",
+                title=obs_title,
+                author=obs.author,
+                observations=[ev],
+                spine_reading=SpineReading(
+                    frame_ref=obs.frame_ref,
+                    bbox_xyxy=obs.bbox_xyxy,
+                    model=obs.model,
+                    read_bbox_xyxy=obs.bbox_xyxy,
+                    rotation_degrees=0,
+                    raw_text=obs.verbatim_text or obs_title,
+                    engine="Gemini Live",
+                    uncertainty_reason=obs.uncertainty,
+                    processing_ms=0.0,
+                ),
+            )
+            books.append(new_book)
+            reviews.append(
+                Review(
+                    ref_id=new_book.id,
+                    reason=(
+                        "Corroborated from structured live observation; verify spine bounds "
+                        "and unverified bibliographic fields."
+                    ),
+                    evidence=ev,
+                )
+            )
+        else:
+            reviews.append(
+                Review(
+                    ref_id=obs.id,
+                    reason=(
+                        f"Live observation on {obs.frame_ref} noted "
+                        f"'{obs_title or obs.verbatim_text}' without a localized bounding box; "
+                        "verify against sweep frames."
+                    ),
+                    frame_ref=obs.frame_ref,
+                )
+            )
+
+
 def _vision_book_review(book: Book, result: VisionSweepResult) -> Review | None:
     reading = book.spine_reading
     evidence = book.observations[0] if book.observations else None
@@ -1149,14 +1313,23 @@ def _reconcile_vision_sweep(
                 )
                 proj_area = max(1, _box_area(proj_t))
                 covered = 0
+                src_frame = tracks[t_idx].source_frame
                 for o_idx, prop in enumerate(proposals):
-                    if o_idx in matched_obs and prop.status != "unidentified":
-                        ix1 = max(proj_t[0], prop.box.bbox_xyxy[0])
-                        iy1 = max(proj_t[1], prop.box.bbox_xyxy[1])
-                        ix2 = min(proj_t[2], prop.box.bbox_xyxy[2])
-                        iy2 = min(proj_t[3], prop.box.bbox_xyxy[3])
-                        if ix2 > ix1 and iy2 > iy1:
-                            covered += (ix2 - ix1) * (iy2 - iy1)
+                    if o_idx not in matched_obs or prop.status == "unidentified":
+                        continue
+                    matched_track = tracks[matched_obs[o_idx]]
+                    if src_frame is not None and src_frame.frame_ref in {
+                        obs.frame_ref for obs in matched_track.book.observations
+                    }:
+                        continue
+                    if _box_area(prop.box.bbox_xyxy) < proj_area * 1.25:
+                        continue
+                    ix1 = max(proj_t[0], prop.box.bbox_xyxy[0])
+                    iy1 = max(proj_t[1], prop.box.bbox_xyxy[1])
+                    ix2 = min(proj_t[2], prop.box.bbox_xyxy[2])
+                    iy2 = min(proj_t[3], prop.box.bbox_xyxy[3])
+                    if ix2 > ix1 and iy2 > iy1:
+                        covered += (ix2 - ix1) * (iy2 - iy1)
                 if covered / proj_area >= 0.40:
                     tracks[
                         t_idx
@@ -1223,30 +1396,70 @@ def _reconcile_vision_sweep(
         kept_tracks.append(track)
 
     seen_named: list[tuple[Book, set[str]]] = []
+    all_named: list[tuple[Book, set[str]]] = [
+        (t.book, {obs.frame_ref for obs in t.book.observations})
+        for t in kept_tracks
+        if t.book.title is not None
+    ]
     books: list[Book] = []
     for track in kept_tracks:
         book = track.book
         track_frames = {obs.frame_ref for obs in book.observations}
-        if book.title is not None and any(
-            _titles_same_work(prev.title, prev.author, book.title, book.author)
-            and not (prev_frames & track_frames)
-            for prev, prev_frames in seen_named
-        ):
+        raw_hint = (
+            book.spine_reading.raw_text.strip()
+            if book.spine_reading and book.spine_reading.raw_text
+            else None
+        )
+        partial_dup = (
+            book.status == "unidentified"
+            and raw_hint is not None
+            and len(title_key(raw_hint)) >= 6
+            and any(
+                (
+                    _titles_same_work(named.title, named.author, raw_hint, book.author)
+                    or (
+                        len(title_key(raw_hint).split()) >= 2
+                        and title_key(raw_hint) == title_key(named.title or "")
+                    )
+                )
+                and not (named_frames & track_frames)
+                for named, named_frames in all_named
+            )
+        )
+        if (
+            book.title is not None
+            and any(
+                _titles_same_work(prev.title, prev.author, book.title, book.author)
+                and not (prev_frames & track_frames)
+                for prev, prev_frames in seen_named
+            )
+        ) or partial_dup:
             book.duplicate_review_excluded = True
             reviews.append(
                 Review(
                     ref_id=book.id,
-                    reason="Potential duplicate of an unlinked cross-frame sighting with matching title; additional value excluded from financial totals pending duplicate review.",
+                    reason=(
+                        "Potential duplicate of an unlinked partial spine reading matching an identified book; "
+                        "excluded from confirmed counts and financial totals pending review."
+                        if partial_dup
+                        else "Potential duplicate of an unlinked cross-frame sighting with matching title; "
+                        "additional value excluded from financial totals pending duplicate review."
+                    ),
                     evidence=book.observations[0] if book.observations else None,
                 )
             )
-        if book.title is not None:
+        if (
+            book.title is not None
+            and not book.duplicate_review_excluded
+            and book.status != "unidentified"
+        ):
             seen_named.append((book, track_frames))
         books.append(book)
     for book in books:
         book_review = _vision_book_review(book, vision_result)
         if book_review is not None:
             reviews.append(book_review)
+    _apply_live_observations(store, sweep_id, books, reviews)
     return store.publish_reconciliation(
         sweep_id, Reconciliation(books=books, review_queue=reviews)
     )
@@ -1399,6 +1612,7 @@ def _reconcile_sweep_locked(store: Storage, sweep_id: UUID) -> Reconciliation:
         reviews.append(Review(ref_id=exclusion.id, reason=reason, evidence=evidence))
     books = [track.book for track in tracks if track.book.id not in excluded_ids]
     reviews.extend(Review(ref_id=book.id, reason=UNIDENTIFIED) for book in books)
+    _apply_live_observations(store, sweep_id, books, reviews)
     return store.publish_reconciliation(
         sweep_id, Reconciliation(books=books, review_queue=reviews)
     )

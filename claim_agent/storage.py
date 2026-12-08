@@ -22,6 +22,7 @@ from .models import (
     Identification,
     Item,
     ItemDetection,
+    LiveObservation,
     Packet,
     Reconciliation,
     Review,
@@ -122,6 +123,19 @@ class Storage:
                     retrieved_at TEXT NOT NULL,
                     result TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS live_observations (
+                    id TEXT PRIMARY KEY,
+                    sweep_id TEXT NOT NULL REFERENCES sweeps(id),
+                    frame_id TEXT NOT NULL REFERENCES frames(id),
+                    frame_ref TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    title TEXT,
+                    author TEXT,
+                    verbatim_text TEXT,
+                    bbox_xyxy TEXT,
+                    uncertainty TEXT
+                );
             """)
 
     @contextmanager
@@ -221,6 +235,118 @@ class Storage:
         if row is None:
             raise HTTPException(404, "Frame not found in this sweep.")
         return Frame(**dict(row))
+
+    @staticmethod
+    def find_frame_by_id(
+        db: sqlite3.Connection, sweep_id: UUID, frame_id: UUID
+    ) -> Frame | None:
+        row = db.execute(
+            "SELECT * FROM frames WHERE sweep_id = ? AND id = ?",
+            (str(sweep_id), str(frame_id)),
+        ).fetchone()
+        return Frame(**dict(row)) if row is not None else None
+
+    @staticmethod
+    def _live_observation_from_row(row: sqlite3.Row) -> LiveObservation:
+        bbox = json.loads(row["bbox_xyxy"]) if row["bbox_xyxy"] else None
+        return LiveObservation(
+            id=UUID(row["id"]),
+            frame_id=UUID(row["frame_id"]),
+            frame_ref=row["frame_ref"],
+            observed_at=datetime.fromisoformat(row["observed_at"]),
+            model=row["model"],
+            title=row["title"],
+            author=row["author"],
+            verbatim_text=row["verbatim_text"],
+            bbox_xyxy=tuple(bbox) if bbox else None,
+            uncertainty=row["uncertainty"],
+        )
+
+    @staticmethod
+    def live_observations(
+        db: sqlite3.Connection, sweep_id: UUID
+    ) -> list[LiveObservation]:
+        rows = db.execute(
+            "SELECT * FROM live_observations WHERE sweep_id = ? ORDER BY observed_at, rowid",
+            (str(sweep_id),),
+        ).fetchall()
+        return [Storage._live_observation_from_row(row) for row in rows]
+
+    def save_live_observation(
+        self,
+        sweep_id: UUID,
+        frame_id: UUID,
+        *,
+        model: str,
+        title: str | None = None,
+        author: str | None = None,
+        verbatim_text: str | None = None,
+        bbox_xyxy: tuple[int, int, int, int] | None = None,
+        uncertainty: str | None = None,
+    ) -> LiveObservation | None:
+        with self.connection(write=True) as db:
+            self.sweep_row(db, sweep_id)
+            if db.execute(
+                "SELECT 1 FROM capture_ends WHERE sweep_id = ?", (str(sweep_id),)
+            ).fetchone():
+                return None
+            frame = self.find_frame_by_id(db, sweep_id, frame_id)
+            if frame is None:
+                return None
+            clean_title = (title or "").strip() or None
+            clean_author = (author or "").strip() or None
+            clean_verbatim = (verbatim_text or "").strip() or None
+            clean_uncertainty = (uncertainty or "").strip() or None
+            if not clean_title and not clean_verbatim:
+                return None
+            norm_key = "|".join(
+                (
+                    (clean_title or "").casefold(),
+                    (clean_verbatim or "").casefold(),
+                    json.dumps(list(bbox_xyxy)) if bbox_xyxy else "",
+                )
+            )
+            obs_id = uuid5(frame_id, f"live-observation:{norm_key}")
+            now = datetime.now(UTC)
+            obs = LiveObservation(
+                id=obs_id,
+                frame_id=frame.id,
+                frame_ref=frame.frame_ref,
+                observed_at=now,
+                model=model,
+                title=clean_title,
+                author=clean_author,
+                verbatim_text=clean_verbatim,
+                bbox_xyxy=bbox_xyxy,
+                uncertainty=clean_uncertainty,
+            )
+            db.execute(
+                "INSERT INTO live_observations "
+                "(id, sweep_id, frame_id, frame_ref, observed_at, model, title, author, verbatim_text, bbox_xyxy, uncertainty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "author=COALESCE(live_observations.author, excluded.author), "
+                "bbox_xyxy=COALESCE(live_observations.bbox_xyxy, excluded.bbox_xyxy), "
+                "verbatim_text=COALESCE(live_observations.verbatim_text, excluded.verbatim_text), "
+                "uncertainty=COALESCE(excluded.uncertainty, live_observations.uncertainty)",
+                (
+                    str(obs.id),
+                    str(sweep_id),
+                    str(obs.frame_id),
+                    obs.frame_ref,
+                    obs.observed_at.isoformat(timespec="microseconds"),
+                    obs.model,
+                    obs.title,
+                    obs.author,
+                    obs.verbatim_text,
+                    json.dumps(list(obs.bbox_xyxy)) if obs.bbox_xyxy else None,
+                    obs.uncertainty,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM live_observations WHERE id = ?", (str(obs.id),)
+            ).fetchone()
+            return self._live_observation_from_row(row) if row is not None else obs
 
     def evidence_bytes(self, sweep_id: UUID, frame: Frame) -> bytes:
         try:
@@ -749,6 +875,7 @@ class Storage:
             }
             items = self.items(db, sweep_id)
             exclusions = self.exclusions(db, sweep_id)
+            live_obs = self.live_observations(db, sweep_id)
             item_reviews = self.tracking_reviews(db, sweep_id) or []
             geometry = db.execute(
                 "SELECT * FROM room_geometry WHERE sweep_id=?", key
@@ -873,6 +1000,7 @@ class Storage:
             ),
             frames=frames,
             book_exclusions=exclusions,
+            live_observations=live_obs,
             room=room,
             books=books,
             items=items,
