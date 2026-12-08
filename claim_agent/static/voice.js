@@ -1,8 +1,9 @@
 // Adapted PCM scheduling and interruption handling from the Insurance Claim Live
 // Agent Team reference (Apache-2.0). See README and third_party/reference-LICENSE.
 export class Playback {
-  constructor(context) {
+  constructor(context, onSpeakingChange = null) {
     this.context = context;
+    this.onSpeakingChange = onSpeakingChange;
     this.sources = new Set();
     this.next = 0;
   }
@@ -14,8 +15,14 @@ export class Playback {
     const source = this.context.createBufferSource();
     source.buffer = buffer;
     source.connect(this.context.destination);
+    const wasEmpty = this.sources.size === 0;
     this.sources.add(source);
-    source.onended = () => { this.sources.delete(source); source.disconnect(); };
+    if (wasEmpty) this.onSpeakingChange?.(true);
+    source.onended = () => {
+      this.sources.delete(source);
+      source.disconnect();
+      if (this.sources.size === 0) this.onSpeakingChange?.(false);
+    };
     const start = Math.max(this.context.currentTime, this.next);
     source.start(start);
     this.next = start + buffer.duration;
@@ -24,17 +31,24 @@ export class Playback {
     for (const source of this.sources) source.stop();
     this.sources.clear();
     this.next = 0;
+    this.onSpeakingChange?.(false);
   }
 }
 
 export class SweepVoice {
-  constructor(status, guidance) {
+  constructor(status, guidance, onState = null) {
     this.status = status;
     this.guidance = guidance;
+    this.onState = onState;
     this.closed = false;
+    this.muted = false;
     // Unlock output under the Start button's user gesture, before camera permission.
     this.context = new AudioContext({ sampleRate: 16000 });
-    this.playback = new Playback(this.context);
+    this.playback = new Playback(this.context, speaking => {
+      if (!this.closed && this.ready) {
+        this.onState?.(speaking ? "speaking" : "listening");
+      }
+    });
     this.unlocked = this.context.resume().then(() => true, () => false);
   }
   connect(base) {
@@ -44,12 +58,16 @@ export class SweepVoice {
       channelCount: 1, echoCancellation: true, noiseSuppression: true
     } }).then(stream => {
       if (this.closed) stream.getTracks().forEach(track => track.stop());
-      else this.stream = stream;
+      else {
+        this.stream = stream;
+        this.setMuted(this.muted);
+      }
     }, error => { this.microphoneError = error; });
     const url = new URL(base + "/voice", location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = this.socket = new WebSocket(url);
     socket.binaryType = "arraybuffer";
+    this.onState?.("connecting");
     this.status("Connecting to live voice…");
     socket.onmessage = async ({ data }) => {
       if (this.closed) return;
@@ -65,6 +83,7 @@ export class SweepVoice {
             break;
           case "ready":
             this.ready = true;
+            this.onState?.(this.playback.sources.size > 0 ? "speaking" : "listening");
             this.status("Voice connected. You can interrupt the guide.");
             if (this.view) this.sendView(this.view);
             break;
@@ -75,14 +94,21 @@ export class SweepVoice {
             this.guidance(event);
             break;
           case "error":
-            this.close(event.message);
+            this.close(event.message, "unavailable");
             break;
         }
       } catch (error) {
-        this.close("Voice unavailable. " + error.message);
+        this.close("Voice unavailable. " + error.message, "unavailable");
       }
     };
-    socket.onerror = socket.onclose = () => this.close("Voice disconnected. Camera capture continues.");
+    socket.onerror = socket.onclose = () => this.close("Voice disconnected. Camera capture continues.", "disconnected");
+  }
+  setMuted(muted) {
+    this.muted = !!muted;
+    this.stream?.getAudioTracks().forEach(track => {
+      track.enabled = !this.muted;
+    });
+    return this.muted;
   }
   sendView(view) {
     this.view = view;
@@ -91,6 +117,7 @@ export class SweepVoice {
     }
   }
   async startMicrophone() {
+    this.onState?.("connecting");
     this.status("Allow microphone access for voice guidance.");
     await this.microphone;
     if (this.closed) return;
@@ -104,16 +131,16 @@ export class SweepVoice {
     processor.port.onmessage = ({ data }) => {
       if (this.ready && this.socket.readyState === WebSocket.OPEN) {
         if (this.socket.bufferedAmount > 64000) {
-          this.close("Voice stopped because the audio connection fell behind.");
+          this.close("Voice stopped because the audio connection fell behind.", "disconnected");
           return;
         }
         this.socket.send(data);
       }
     };
-    this.stream.getAudioTracks()[0].onended = () => this.close("Microphone disconnected.");
+    this.stream.getAudioTracks()[0].onended = () => this.close("Microphone disconnected.", "disconnected");
     this.socket.send("start");
   }
-  close(message) {
+  close(message, state = "disconnected") {
     if (this.closed) return;
     this.closed = true;
     this.ready = false;
@@ -121,6 +148,7 @@ export class SweepVoice {
     this.stream?.getTracks().forEach(track => track.stop());
     this.socket?.close();
     void this.context.close();
+    this.onState?.(state);
     this.status(message);
   }
 }

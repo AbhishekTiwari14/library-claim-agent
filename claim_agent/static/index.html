@@ -2,43 +2,258 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Library sweep</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Library Claim — Contents Assessment</title>
   <link rel="stylesheet" href="/static/sweep.css">
   <script type="module" src="/static/sweep.js"></script>
 </head>
 <body>
-<main>
-  <h1>Library sweep</h1>
-  <form id="controls">
-    <label>Country code<input id="country" value="IN" pattern="[A-Z]{2}" maxlength="2" required></label>
-    <label>Currency<input id="currency" value="INR" pattern="[A-Z]{3}" maxlength="3" required></label>
-    <button id="start">Start sweep</button>
-    <button id="end" type="button" hidden>End sweep</button>
-  </form>
-  <figure><video id="preview" autoplay muted playsinline aria-label="Live camera preview"></video></figure>
-  <p id="capture" role="status">Confirm your country and currency to start.</p>
-  <p id="voice-status" role="status"></p>
-  <section aria-labelledby="evidence-heading">
-    <h2 id="evidence-heading">Evidence frames</h2>
-    <p id="upload" role="status">No frames captured.</p>
-    <p id="recapture-status" role="status"></p>
-    <button id="retry" type="button" hidden>Retry upload</button>
-    <ul id="frames"></ul>
+<main id="app" class="app-shell" data-screen="setup">
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l7 3v5c0 5-3.2 8.4-7 10-3.8-1.6-7-5-7-10V6l7-3z"/>
+          <path d="M9 10h6M9 14h4"/>
+        </svg>
+      </span>
+      <span class="brand-name">Library Claim</span>
+    </div>
+    <div class="header-meta">
+      <span id="header-timer" class="header-pill" hidden>00:00</span>
+      <span id="header-badge" class="header-pill header-pill-muted">Assessment setup</span>
+    </div>
+  </header>
+
+  <section class="screen screen-setup" data-view="setup" aria-labelledby="setup-heading">
+    <div class="card setup-card">
+      <p class="eyebrow">Contents Documentation</p>
+      <h1 id="setup-heading">Library Contents Assessment</h1>
+      <p class="lead">Capture shelves, book spines, and nearby household items in a single steady sweep with real-time framing guidance and evidence-linked valuation.</p>
+
+      <form id="controls" class="setup-form">
+        <div class="field-grid">
+          <label class="field" for="country">
+            <span>Country code</span>
+            <input id="country" value="IN" pattern="[A-Z]{2}" maxlength="2" autocomplete="country" required>
+            <small>ISO 2-letter market</small>
+          </label>
+          <label class="field" for="currency">
+            <span>Currency</span>
+            <input id="currency" value="INR" pattern="[A-Z]{3}" maxlength="3" autocomplete="transaction-currency" required>
+            <small>3-letter claim currency</small>
+          </label>
+        </div>
+
+        <ul class="guidance-list" aria-label="Before you begin">
+          <li>
+            <span class="guide-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                <circle cx="12" cy="13" r="4"/>
+              </svg>
+            </span>
+            <div>
+              <strong>Camera &amp; microphone</strong>
+              <span>Uses the rear camera for high-resolution evidence frames and optional microphone audio for live framing guidance.</span>
+            </div>
+          </li>
+          <li>
+            <span class="guide-icon guide-icon-warn" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M12 8v4M12 16h.01"/>
+              </svg>
+            </span>
+            <div>
+              <strong>Privacy reminder</strong>
+              <span>Keep people, faces, and personal documents outside the camera frame during capture.</span>
+            </div>
+          </li>
+        </ul>
+
+        <button id="start" class="btn btn-primary btn-block" type="submit" aria-label="Start sweep">
+          Start assessment
+        </button>
+      </form>
+    </div>
   </section>
-  <a id="packet" hidden>Open sweep packet</a>
-  <a id="export" hidden>Download claim packet</a>
-  <a id="measure" hidden>Measure book spines</a>
-  <a id="measure-wall" hidden>Measure room walls</a>
-  <a id="measure-shelving" hidden>Measure shelving</a>
-  <div id="item-pricing"></div>
-  <p id="final-summary" role="status" hidden></p>
-  <button id="play-summary" type="button" hidden>Play spoken summary</button>
-  <section aria-label="Provisional book detections">
-    <h2>Provisional book detections</h2>
-    <p id="analysis-status" role="status"></p>
-    <p id="correction-status" role="status"></p>
-    <div id="analysis-result"></div>
+
+  <section class="screen screen-capture" data-view="capture" aria-label="Live assessment">
+    <div class="capture-stage">
+      <div class="telemetry-bar">
+        <span id="frame-count-pill" class="stat-pill">0 frames</span>
+        <span id="quality-badge" class="stat-pill stat-pill-neutral">Awaiting frame</span>
+        <span id="upload" class="telemetry-text" role="status">No frames captured.</span>
+      </div>
+
+      <div id="upload-alert" class="inline-alert" hidden>
+        <button id="retry" class="btn btn-warning btn-sm" type="button" hidden>Retry upload</button>
+      </div>
+
+      <figure class="camera-frame">
+        <video id="preview" autoplay muted playsinline aria-label="Live camera preview"></video>
+      </figure>
+
+      <div class="guide-panel" aria-label="Live AI framing guide">
+        <div class="guide-head">
+          <span class="guide-title">
+            <span id="voice-indicator" class="voice-dot" data-state="disconnected" aria-hidden="true"></span>
+            <span>AI Guide</span>
+          </span>
+          <span id="voice-state-label" class="voice-state-pill">Connecting</span>
+        </div>
+        <p id="voice-status" class="guide-status" role="status"></p>
+        <p id="recapture-status" class="guide-note" role="status"></p>
+        <p id="correction-status" class="guide-note" role="status"></p>
+      </div>
+
+      <div class="evidence-deck">
+        <section class="deck-card deck-detections" aria-label="Provisional book detections">
+          <div class="deck-head">
+            <h2>Provisional frame overlay</h2>
+            <span id="provisional-badge" class="badge badge-warn">Unconfirmed</span>
+          </div>
+          <p id="analysis-status" class="muted-note" role="status"></p>
+          <div id="analysis-result" class="analysis-preview"></div>
+        </section>
+
+        <section class="deck-card deck-frames" aria-labelledby="evidence-heading">
+          <div class="deck-head">
+            <h2 id="evidence-heading">Saved evidence frames</h2>
+          </div>
+          <ul id="frames" class="frame-strip"></ul>
+        </section>
+      </div>
+
+      <details class="capture-drawer">
+        <summary>Calibration &amp; voice command tips</summary>
+        <div class="drawer-body">
+          <p><strong>Metric calibration:</strong> To measure spine widths or room wall areas after finishing, keep a rectangular card or sheet of known dimensions flush against a shelf or wall in at least one frame.</p>
+          <p><strong>Voice exclusions:</strong> Say <em>“exclude book number two”</em> using the green box numbers above, then say <em>“confirm exclusion”</em> within 30 seconds.</p>
+          <p><strong>Framing help:</strong> Ask aloud whether the camera is close enough, blurred, or readable.</p>
+        </div>
+      </details>
+    </div>
+
+    <div class="capture-dock">
+      <button id="mic-toggle" class="btn btn-dark-ghost" type="button" disabled aria-pressed="false">Mic</button>
+      <button id="end" class="btn btn-primary dock-end" type="button" hidden>End sweep</button>
+    </div>
+  </section>
+
+  <section class="screen screen-status" data-view="processing-or-report" aria-label="Assessment status and report">
+    <div class="status-banner card" id="status-banner">
+      <div class="status-banner-main">
+        <span id="status-badge" class="badge badge-info">Processing</span>
+        <p id="capture" class="banner-status" role="status">Confirm your country and currency to start.</p>
+      </div>
+      <div id="processing-timer-wrap" class="processing-meta" hidden>
+        <span>Elapsed</span>
+        <strong id="processing-elapsed">00:00</strong>
+      </div>
+    </div>
+
+    <section id="processing-panel" class="card processing-card" data-only="processing" aria-labelledby="processing-heading">
+      <h2 id="processing-heading">Generating Verified Claim Packet</h2>
+      <p class="lead-sm">Each stage updates directly from server responses while saved evidence stays intact.</p>
+      <ol id="pipeline-steps" class="pipeline-list">
+        <li data-stage="complete" data-state="pending"><span class="step-dot" aria-hidden="true"></span><span>Capture complete</span></li>
+        <li data-stage="reconcile" data-state="pending"><span class="step-dot" aria-hidden="true"></span><span>Reconciliation &amp; visual analysis</span></li>
+        <li data-stage="identify" data-state="pending"><span class="step-dot" aria-hidden="true"></span><span>Spine identification</span></li>
+        <li data-stage="price" data-state="pending"><span class="step-dot" aria-hidden="true"></span><span>Book &amp; item pricing lookup</span></li>
+        <li data-stage="packet" data-state="pending"><span class="step-dot" aria-hidden="true"></span><span>Packet validation &amp; summary</span></li>
+      </ol>
+      <div id="processing-warnings" class="notice notice-warn" hidden></div>
+      <div id="processing-actions" class="processing-actions" hidden>
+        <button id="retry-end" class="btn btn-primary" type="button">Retry</button>
+      </div>
+    </section>
+
+    <section id="report-panel" class="report-shell" data-only="report" aria-labelledby="report-heading">
+      <div class="report-hero card">
+        <div class="report-hero-top">
+          <div>
+            <p class="eyebrow">Claim Documentation</p>
+            <h1 id="report-heading">Assessment Report</h1>
+            <p id="report-meta" class="muted-note"></p>
+          </div>
+          <div class="report-primary-actions">
+            <a id="export" class="btn btn-primary" hidden>Download claim packet</a>
+            <a id="packet" class="btn btn-secondary" hidden>Open sweep packet</a>
+            <button id="new-sweep" class="btn btn-ghost" type="button" hidden>New assessment</button>
+          </div>
+        </div>
+
+        <div class="spoken-summary-box">
+          <div class="spoken-summary-head">
+            <h2>Executive Summary</h2>
+            <button id="play-summary" class="btn btn-secondary btn-sm" type="button" hidden>Play spoken summary</button>
+          </div>
+          <p id="final-summary" class="summary-copy" role="status" hidden></p>
+          <p id="report-voice-status" class="muted-note" role="status"></p>
+        </div>
+      </div>
+
+      <div id="kpi-grid" class="kpi-grid" aria-label="Assessment totals">
+        <article class="kpi-card">
+          <span class="kpi-label">Verified New Replacement</span>
+          <strong id="kpi-new-value" class="kpi-value">—</strong>
+          <small id="kpi-new-note" class="kpi-note"></small>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Verified Used Market</span>
+          <strong id="kpi-used-value" class="kpi-value">—</strong>
+          <small id="kpi-used-note" class="kpi-note"></small>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Physical Inventory</span>
+          <strong id="kpi-count-value" class="kpi-value">—</strong>
+          <small id="kpi-count-note" class="kpi-note"></small>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Review Queue</span>
+          <strong id="kpi-review-value" class="kpi-value">—</strong>
+          <small id="kpi-review-note" class="kpi-note"></small>
+        </article>
+      </div>
+
+      <section class="card measurement-actions-card" aria-label="Measurement and calibration tools">
+        <div class="section-head">
+          <h2>Calibration &amp; Measurements</h2>
+          <p class="muted-note">Mark known-size rectangular references on saved frames to record metric dimensions.</p>
+        </div>
+        <div class="action-links">
+          <a id="measure" class="btn btn-secondary" hidden>Measure book spines</a>
+          <a id="measure-wall" class="btn btn-secondary" hidden>Measure room walls</a>
+          <a id="measure-shelving" class="btn btn-secondary" hidden>Measure shelving</a>
+        </div>
+      </section>
+
+      <div id="item-pricing" class="card item-pricing-card" hidden></div>
+
+      <div class="report-accordions">
+        <details class="card report-section" open>
+          <summary><span>Book Inventory</span><span id="books-section-count" class="badge badge-neutral">0</span></summary>
+          <div id="report-books" class="section-body"></div>
+        </details>
+
+        <details class="card report-section" open>
+          <summary><span>Non-Book Inventory</span><span id="items-section-count" class="badge badge-neutral">0</span></summary>
+          <div id="report-items" class="section-body"></div>
+        </details>
+
+        <details class="card report-section">
+          <summary><span>Room &amp; Shelving Measurements</span><span id="room-section-badge" class="badge badge-neutral">Unmeasured</span></summary>
+          <div id="report-measurements" class="section-body"></div>
+        </details>
+
+        <details class="card report-section" open>
+          <summary><span>Review &amp; Exceptions</span><span id="review-section-count" class="badge badge-warn">0</span></summary>
+          <div id="report-reviews" class="section-body"></div>
+        </details>
+      </div>
+    </section>
   </section>
 </main>
 </body>

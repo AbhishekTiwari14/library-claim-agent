@@ -482,3 +482,196 @@ class BrowserCaptureTest(unittest.TestCase):
         expect(page.locator("#capture")).to_have_text("Sweep ended.")
         self.assertTrue(any(len(chunk) == 1024 for chunk in microphone))
         self.assertEqual(page.evaluate("stoppedAudio"), 3)
+
+    def test_four_screen_workflow_responsive_failure_recovery_and_partial_report(self):
+        page = self.page
+        screenshots_dir = os.environ.get("UI_SCREENSHOT_DIR")
+        page.evaluate("""() => {
+          navigator.mediaDevices.getUserMedia = async ({ video }) => {
+            if (!video) return new AudioContext().createMediaStreamDestination().stream;
+            const canvas = document.createElement('canvas');
+            canvas.width = 640; canvas.height = 480;
+            const ctx = canvas.getContext('2d');
+            setInterval(() => {
+              ctx.fillStyle = '#1e293b';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.fillStyle = '#3b82f6';
+              ctx.fillRect(80, 60, 120, 340);
+              ctx.fillStyle = '#e2e8f0';
+              ctx.fillRect(220, 80, 110, 320);
+            }, 100);
+            return canvas.captureStream(10);
+          };
+        }""")
+
+        def check_viewport(width: int, height: int, interactive_selectors: list[str]):
+            page.set_viewport_size({"width": width, "height": height})
+            overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth"
+            )
+            self.assertFalse(overflow, f"Horizontal overflow at {width}x{height}")
+            for sel in interactive_selectors:
+                loc = page.locator(sel)
+                if loc.is_visible():
+                    box = loc.bounding_box()
+                    assert box is not None
+                    self.assertGreaterEqual(
+                        box["height"], 44.0, f"{sel} too short at {width}px"
+                    )
+                    self.assertGreaterEqual(box["x"], 0.0)
+                    self.assertLessEqual(box["x"] + box["width"], float(width) + 0.5)
+
+        # Screen 1 — Setup across mobile and desktop viewports
+        for vw, vh in ((360, 740), (390, 844), (412, 915), (768, 1024), (1280, 900)):
+            check_viewport(vw, vh, ["#start", "#country", "#currency"])
+        self.assertEqual(page.locator("#app").get_attribute("data-screen"), "setup")
+        if screenshots_dir:
+            for label, vw, vh in (("mobile", 390, 844), ("desktop", 1280, 900)):
+                page.set_viewport_size({"width": vw, "height": vh})
+                page.screenshot(
+                    path=str(Path(screenshots_dir) / f"1_setup_{label}.png"),
+                    full_page=True,
+                )
+
+        # Screen 2 — Live assessment (disconnected/unavailable mic continues capture)
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.route(
+            "**/analysis/*",
+            lambda route: route.fulfill(
+                response=route.fetch(),
+                json={
+                    **route.fetch().json(),
+                    "books": [{"bbox_xyxy": [80, 60, 200, 400]}],
+                    "quality": {"blurred": False, "sharpness": 312.4},
+                },
+            ),
+        )
+        page.get_by_role("button", name="Start sweep").click()
+        expect(page.locator("#app")).to_have_attribute("data-screen", "capture")
+        expect(page.locator("#frames a")).to_have_count(1, timeout=10000)
+        expect(page.locator("#quality-badge")).to_contain_text("Sharp")
+        expect(page.locator("#voice-state-label")).to_have_text("Unavailable")
+        for vw, vh in ((360, 740), (390, 844), (412, 915), (768, 1024), (1280, 900)):
+            check_viewport(vw, vh, ["#end", "#mic-toggle"])
+        if screenshots_dir:
+            for label, vw, vh in (("mobile", 390, 844), ("desktop", 1280, 900)):
+                page.set_viewport_size({"width": vw, "height": vh})
+                page.screenshot(
+                    path=str(Path(screenshots_dir) / f"2_capture_{label}.png"),
+                    full_page=True,
+                )
+
+        # Screen 3 — Processing failure -> error warning -> retry recovery
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.route("**/reconcile", lambda route: route.fulfill(status=503), times=1)
+        page.get_by_role("button", name="End sweep").click()
+        expect(page.locator("#app")).to_have_attribute("data-screen", "processing")
+        expect(page.locator("#processing-warnings")).to_contain_text("HTTP 503")
+        expect(page.locator("#retry-end")).to_have_text("Retry reconciliation")
+        for vw, vh in ((360, 740), (390, 844), (1280, 900)):
+            check_viewport(vw, vh, ["#retry-end"])
+        if screenshots_dir:
+            for label, vw, vh in (("mobile", 390, 844), ("desktop", 1280, 900)):
+                page.set_viewport_size({"width": vw, "height": vh})
+                page.screenshot(
+                    path=str(Path(screenshots_dir) / f"3_processing_error_{label}.png"),
+                    full_page=True,
+                )
+
+        # Retry reconciliation succeeds with partial identified + unidentified + priced + review data
+        def mock_packet(route):
+            real = route.fetch().json()
+            ref = real["frames"][0]["frame_ref"]
+            real["books"] = [
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "frame_ref": ref,
+                    "status": "identified",
+                    "title": "The Psychology of Money",
+                    "author": "Morgan Housel",
+                    "replacement_cost": {
+                        "amount": 329.0,
+                        "currency": "INR",
+                        "condition": "new",
+                        "seller": "Bookscape",
+                        "url": "https://bookscape.com/example",
+                        "retrieved_at": "2026-12-08T10:00:00Z",
+                    },
+                    "used_value": {"reason": "No verified used-market match."},
+                    "observations": [
+                        {
+                            "frame_ref": ref,
+                            "bbox_xyxy": [80, 60, 200, 400],
+                            "model": "gemini-3.6-flash",
+                        }
+                    ],
+                    "spine_reading": {
+                        "frame_ref": ref,
+                        "bbox_xyxy": [80, 60, 200, 400],
+                        "read_bbox_xyxy": [80, 60, 200, 400],
+                        "rotation_degrees": 0,
+                        "raw_text": "THE PSYCHOLOGY OF MONEY MORGAN HOUSEL",
+                        "engine": "Gemini Vision",
+                        "model": "gemini-3.6-flash",
+                        "processing_ms": 120.0,
+                    },
+                },
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "frame_ref": ref,
+                    "status": "unidentified",
+                    "title": None,
+                    "replacement_cost": {"reason": "Spine illegible."},
+                    "used_value": {},
+                    "observations": [
+                        {"frame_ref": ref, "bbox_xyxy": [220, 80, 330, 400]}
+                    ],
+                },
+            ]
+            real["items"] = [
+                {
+                    "id": "33333333-3333-3333-3333-333333333333",
+                    "category": "chair",
+                    "frame_ref": ref,
+                    "category_source": "Gemini Vision",
+                    "model": "gemini-3.6-flash",
+                    "replacement_cost": {},
+                    "observations": [{"frame_ref": ref, "bbox_xyxy": [10, 10, 70, 90]}],
+                }
+            ]
+            real["review_queue"] = [
+                {
+                    "ref_id": "22222222-2222-2222-2222-222222222222",
+                    "reason": "Unidentified physical book: spine blurred.",
+                    "frame_ref": ref,
+                }
+            ]
+            real["totals"]["book_count"] = 2
+            real["totals"]["books_identified"] = 1
+            real["totals"]["books_unidentified"] = 1
+            real["totals"]["books_replacement_cost"] = 329.0
+            real["totals"]["excluded_from_totals"] = 2
+            route.fulfill(json=real)
+
+        page.route("**/packet", mock_packet)
+        page.get_by_role("button", name="Retry reconciliation").click()
+        expect(page.locator("#app")).to_have_attribute(
+            "data-screen", "report", timeout=15000
+        )
+        expect(page.locator("#kpi-new-value")).to_have_text("INR 329.00")
+        expect(page.locator("#kpi-used-value")).to_have_text("Unavailable")
+        expect(page.locator("#report-books")).to_contain_text("The Psychology of Money")
+        expect(page.locator("#report-books")).to_contain_text("Unidentified book")
+        expect(page.locator("#report-books")).to_contain_text("Bookscape")
+        expect(page.locator("#report-items")).to_contain_text("chair")
+        expect(page.locator("#report-reviews")).to_contain_text("spine blurred")
+        expect(page.locator("#play-summary")).to_be_visible()
+        for vw, vh in ((360, 740), (390, 844), (412, 915), (768, 1024), (1280, 900)):
+            check_viewport(vw, vh, ["#export", "#packet", "#play-summary"])
+        if screenshots_dir:
+            for label, vw, vh in (("mobile", 390, 844), ("desktop", 1280, 900)):
+                page.set_viewport_size({"width": vw, "height": vh})
+                page.screenshot(
+                    path=str(Path(screenshots_dir) / f"4_report_{label}.png"),
+                    full_page=True,
+                )

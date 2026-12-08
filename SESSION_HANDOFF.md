@@ -1,7 +1,18 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Physical rehearsal recovery verified: Vision `503`/`4xx` circuit breaker + `210 s` browser reconcile budget (`claim_agent/vision.py`, `reconciliation.py`, `sweep.js`), Live `send_client_content(..., turn_complete=False)` visual snapshots + quality telemetry and `SpeechConfig(language_code="en-US")` English-only guidance (`claim_agent/voice.py`), and synchronous Android `AudioContext(24000)` unlock + `#play-summary` + spoken failure notice (`claim_agent/static/voice.js`, `sweep.js`, `index.html`, `packet.py`). Full `unittest` suite passes (`78` tests in `123.314 s`), along with Ruff (`36` files), mypy (`0` issues in `36` source files), and JS syntax checks.
+**Status:** Mobile-first four-screen insurance UI redesign (`claim_agent/static/index.html`, `sweep.css`, `sweep.js`, `voice.js`) verified across `360px`–`1280px` viewports alongside the physical rehearsal fixes (`61a9c28`), `gemini-3.6-flash` + bounded `gemini-3.8-flash` fallback, Live visual frame context, English-only `SpeechConfig`, and concurrent pricing. Full `unittest` suite passes (`79` tests in `129.014 s`), along with Ruff (`36` files), mypy (`0` issues in `36` source files), JS syntax checks, and Playwright screenshots across all four screens.
+
+## Four-screen mobile-first insurance UI (`claim_agent/static/`)
+
+1. **Design system & layout (`index.html`, `sweep.css`, `sweep.js`, `voice.js`):**
+   - Built on the existing HTML/CSS/ES-module stack with zero build tools or external runtime dependencies using Midnight Navy (`#101828`), Royal Blue (`#2563EB`), Soft White (`#F8FAFC`), Emerald (`#059669`), and Amber (`#D97706`), `44px+` interactive targets, `100dvh` + `env(safe-area-inset-bottom)`, `prefers-reduced-motion` support, and compatible `/measure` & `/shelving` styling.
+   - **Screen 1 (Setup):** Minimal `Library Claim` header, country/currency inputs, camera/microphone and privacy guidance, and prominent `Start assessment` CTA.
+   - **Screen 2 (Live Assessment):** Dark camera-first viewport without cropping saved evidence, real elapsed timer, sharp/blurred quality badge, upload timing telemetry, dedicated AI Guide panel wired to live WebAudio/WebSocket states (`connecting`, `listening`, `speaking`, `disconnected`, `unavailable`), provisional detection overlay + horizontal frame strip, expandable calibration/voice tips, and sticky `Mic | End sweep` thumb dock.
+   - **Screen 3 (Processing):** Real API-driven 5-stage pipeline (`Capture complete`, `Reconciliation & visual analysis`, `Spine identification`, `Book & item pricing lookup`, `Packet validation & summary`), elapsed timer (no fake percentage bars), surfaced `review_queue` warnings, duplicate-submit lock, and `Retry reconciliation` recovery keeping saved frames intact.
+   - **Screen 4 (Assessment Report):** Verified totals & counts (clearly distinguishing unknown/uncalibrated/`Unavailable`/`Unpriced` from zero), executive summary with synchronous `Play spoken summary`, prominent `Download claim packet` CTA, directly accessible measurement links (`Measure book spines`, `Measure room walls`, `Measure shelving`), and expandable Book Inventory, Non-Book Inventory, Room & Shelving Measurements, and Review & Exceptions sections with source URLs, retrieval dates, and frame provenance.
+2. **Verification (`test_browser_capture.py`):**
+   - Added `test_four_screen_workflow_responsive_failure_recovery_and_partial_report` verifying `360px`, `390px`, `412px`, `768px`, and `1280px` layouts (`0` horizontal overflow, `>= 44px` interactive controls), unavailable voice fallback, `503` reconciliation retry recovery, and partial/unidentified/priced report rendering (`7/7` browser capture tests + `79/79` full suite passing cleanly).
 
 ## Physical sweep 68b3e4c8 recovery (`D-022`)
 
