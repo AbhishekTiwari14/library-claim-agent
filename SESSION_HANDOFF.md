@@ -1,7 +1,7 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Audited sweep `036ae9be` (`1/6` Vision frames, `12/14` books, `8` titles) (`D-028`): fixed `HTTP 400 INVALID_ARGUMENT` bugs in `_thinking_config()` (`gemini-3.5-flash-lite` -> `MINIMAL`, `gemini-3.7-flash` -> `thinking_budget=0`), hardened `503` transient spike resilience so proven/concurrent models do not blacklist at `2` fast `503`s (`3` attempts + `2–4 s` backoff), removed the `600.0` sharpness cap in `_frame_clarity_score()` (`F09` `1858.5` beats `F06` `761.2`), and updated `.env`/`.env.example` to `GEMINI_VISION_FALLBACK_MODELS=gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.8-flash` (`10 RPM`, `concurrency=2`, `PREWARM=false`). Note: external Google free-tier APIs currently return server-side `503 UNAVAILABLE` during peak demand (`task-2454`/`task-2480`).
+**Status:** Audited sweep `036ae9be` (`1/6` Vision frames, `12/14` books, `8` titles) (`D-028`): fixed `HTTP 400 INVALID_ARGUMENT` bugs in `_thinking_config()` (`gemini-3.5-flash-lite` -> `MINIMAL`, `gemini-3.7-flash` -> `thinking_budget=0`), hardened `503` transient spike resilience, removed the `600.0` sharpness cap in `_frame_clarity_score()`, and benchmarked live `gemini-3.5-flash-lite` (`6.67 s` on `F09` while `3.1-flash-lite` returned `HTTP 504`), promoting `gemini-3.5-flash-lite` to primary in `.env` / `.env.example` (`gemini-3.1-flash-lite,gemini-3.7-flash,gemini-3.8-flash` fallback, `10 RPM`, `concurrency=2`, `PREWARM=false`). `93/93` unit tests passed.
 
 ## Sweep `036ae9be` `5/6` failure audit, `thinking_config` fix, and `503` resilience (`D-028`)
 
