@@ -1547,3 +1547,339 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             self.assertEqual(vision_calls, calls_after_reconcile)
             self.assertEqual([it["category"] for it in det["items"]], ["cup"])
             self.assertEqual(det["items"][0]["category_source"], "YOLOv10n COCO")
+
+    def test_intra_frame_duplicate_and_subset_title_merge_without_inflating_totals(
+        self,
+    ):
+        img1 = solid_book_image(1080, 1920, "WIDE")
+        img2 = solid_book_image(1080, 1920, "CLOSE")
+        payloads = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [427, 127, 563, 203],
+                            "title": "THE SCIENCE OF STORYTELLING",
+                            "author": "WILL STORR",
+                            "verbatim_text": "WILL STORR THE SCIENCE OF STORYTELLING",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [460, 200, 561, 246],
+                            "title": "INFLUENCE",
+                            "author": None,
+                            "verbatim_text": "INFLUENCE",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [459, 218, 561, 271],
+                            "title": "THE SECRET",
+                            "author": None,
+                            "verbatim_text": "THE SECRET",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [472, 230, 561, 292],
+                            "title": "The Secret",
+                            "author": None,
+                            "verbatim_text": "The Secret",
+                            "status": "identified",
+                        },
+                    ],
+                    "items": [],
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [363, 356, 796, 574],
+                            "title": "The Science of Storytelling",
+                            "author": "Will Storr",
+                            "verbatim_text": "WILL STORR THE SCIENCE OF STORYTELLING",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [374, 421, 807, 578],
+                            "title": "How to Win Friends & Influence People",
+                            "author": "Dale Carnegie",
+                            "verbatim_text": "HOW TO WIN FRIENDS & INFLUENCE PEOPLE DALE CARNEGIE",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [351, 471, 843, 829],
+                            "title": "Influence",
+                            "author": "Robert B. Cialdini, Ph.D.",
+                            "verbatim_text": "INFLUENCE ROBERT B. CIALDINI, Ph.D.",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [421, 580, 819, 874],
+                            "title": "The Secret",
+                            "author": "Rhonda Byrne",
+                            "verbatim_text": "THE SECRET RHONDA BYRNE",
+                            "status": "identified",
+                        },
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+
+        def fake_new(query, matcher, deadline):
+            if "secret" in query:
+                return [
+                    Offer(
+                        title="The Secret",
+                        binding="Paperback",
+                        language="English",
+                        isbn="9781499074345",
+                        publisher=None,
+                        amount=Decimal(1254),
+                        condition="new",
+                        seller="Bookscape",
+                        url="https://bookscape.com/product/secret",
+                        retrieved_at=PRICE_TIME,
+                    )
+                ]
+            return []
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (payloads[data], {"total_tokens": 300}),
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            patch("claim_agent.pricing.new_offers", side_effect=fake_new),
+            patch("claim_agent.pricing.used_offers", return_value=[]),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [(137, 820, 293, 1081)])
+            self._upload(client, base, 1, img2, [(384, 697, 944, 1619)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=6)).isoformat(),
+                    "duration_s": 6.0,
+                },
+            ).raise_for_status()
+            client.post(base + "/reconcile").raise_for_status()
+            client.post(base + "/identify").raise_for_status()
+            client.post(base + "/price").raise_for_status()
+            packet = client.get(base + "/packet").raise_for_status().json()
+            summary = client.get(base + "/summary").raise_for_status().json()["summary"]
+
+            self.assertEqual(len(packet["books"]), 4)
+            titles = [b["title"] for b in packet["books"]]
+            self.assertEqual(
+                set(titles),
+                {
+                    "The Science of Storytelling",
+                    "Influence",
+                    "The Secret",
+                    "How to Win Friends & Influence People",
+                },
+            )
+            secret = next(b for b in packet["books"] if b["title"] == "The Secret")
+            self.assertEqual(len(secret["observations"]), 2)
+            self.assertEqual(secret["author"], "Rhonda Byrne")
+            self.assertEqual(packet["totals"]["books_replacement_cost"], 1254.0)
+            self.assertIn("Books: 4 physical, 4 identified, 0 unidentified.", summary)
+            self.assertIn("INR 1254.00", summary)
+
+    def test_unaligned_cross_frame_same_title_excluded_from_financial_totals_with_review(
+        self,
+    ):
+        img1 = solid_book_image(800, 600, "U1")
+        img2 = solid_book_image(960, 540, "U2")
+        img3 = solid_book_image(640, 480, "U3")
+        payloads = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 100, 800, 260],
+                            "title": "Book Alpha",
+                            "author": "Author One",
+                            "verbatim_text": "Book Alpha Author One",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [150, 290, 800, 450],
+                            "title": "Book Beta",
+                            "author": "Author Two",
+                            "verbatim_text": "Book Beta Author Two",
+                            "status": "identified",
+                        },
+                    ],
+                    "items": [],
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 180, 860, 390],
+                            "title": "Book Alpha",
+                            "author": "Author One",
+                            "verbatim_text": "Book Alpha Author One",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [120, 420, 860, 620],
+                            "title": "Book Beta",
+                            "author": "Author Two",
+                            "verbatim_text": "Book Beta Author Two",
+                            "status": "identified",
+                        },
+                    ],
+                    "items": [],
+                }
+            ),
+            img3: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [200, 500, 850, 720],
+                            "title": "Book Alpha",
+                            "author": "Author One",
+                            "verbatim_text": "Book Alpha Author One",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+
+        def fake_new(query, matcher, deadline):
+            if "alpha" in query:
+                return [
+                    Offer(
+                        title="Book Alpha",
+                        binding="Paperback",
+                        language="English",
+                        isbn="9780000000001",
+                        publisher=None,
+                        amount=Decimal(500),
+                        condition="new",
+                        seller="Bookscape",
+                        url="https://bookscape.com/product/alpha",
+                        retrieved_at=PRICE_TIME,
+                    )
+                ]
+            if "beta" in query:
+                return [
+                    Offer(
+                        title="Book Beta",
+                        binding="Paperback",
+                        language="English",
+                        isbn="9780000000002",
+                        publisher=None,
+                        amount=Decimal(300),
+                        condition="new",
+                        seller="Bookscape",
+                        url="https://bookscape.com/product/beta",
+                        retrieved_at=PRICE_TIME,
+                    )
+                ]
+            return []
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (payloads[data], {}),
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            patch("claim_agent.pricing.new_offers", side_effect=fake_new),
+            patch("claim_agent.pricing.used_offers", return_value=[]),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [(80, 100, 200, 480)])
+            self._upload(client, base, 1, img2, [(180, 70, 370, 460)])
+            self._upload(client, base, 2, img3, [(320, 96, 460, 408)])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            client.post(base + "/reconcile").raise_for_status()
+            client.post(base + "/identify").raise_for_status()
+            client.post(base + "/price").raise_for_status()
+            packet = client.get(base + "/packet").raise_for_status().json()
+            summary = client.get(base + "/summary").raise_for_status().json()["summary"]
+
+            self.assertEqual(len(packet["books"]), 3)
+            alphas = [b for b in packet["books"] if b["title"] == "Book Alpha"]
+            self.assertEqual(len(alphas), 2)
+            self.assertTrue(alphas[1].get("duplicate_review_excluded"))
+            self.assertIsNone(alphas[1]["replacement_cost"]["amount"])
+            self.assertEqual(packet["totals"]["books_replacement_cost"], 800.0)
+            self.assertEqual(packet["totals"]["excluded_from_totals"], 1)
+            self.assertTrue(
+                any("duplicate" in r["reason"].lower() for r in packet["review_queue"])
+            )
+            self.assertIn("INR 800.00", summary)
+            self.assertIn(
+                "1 inventory lines are excluded from financial totals.", summary
+            )
+
+    def test_yolo_non_book_fallback_samples_bounded_frames_and_warns_incomplete(self):
+        img = solid_book_image(800, 600, "FB")
+        detected_calls = 0
+
+        def counting_detect(_data):
+            nonlocal detected_calls
+            detected_calls += 1
+            return (
+                [{"bbox_xyxy": LEFT, "confidence": 0.85, "status": "unidentified"}],
+                [{"bbox_xyxy": RIGHT, "confidence": 0.90, "category": "cup"}],
+            )
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "GOOGLE_API_KEY"}
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("claim_agent.detection.detect_frame", side_effect=counting_detect),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            for idx in range(12):
+                frame = (
+                    client.post(
+                        base + "/frames",
+                        data={
+                            "captured_at": (EPOCH + timedelta(seconds=idx)).isoformat()
+                        },
+                        files={"image": (f"f{idx}.jpg", img, "image/jpeg")},
+                    )
+                    .raise_for_status()
+                    .json()
+                )
+                client.post(base + "/analysis/" + frame["id"]).raise_for_status()
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=12)).isoformat(),
+                    "duration_s": 12.0,
+                },
+            ).raise_for_status()
+            # Offline replay reuses existing cached analysis for frame 1..12 + fallback counts on 8 sampled frames.
+            calls_before_detect = detected_calls
+            det = client.post(base + "/detect-items").raise_for_status().json()
+            self.assertLessEqual(detected_calls - calls_before_detect, 8)
+            self.assertEqual([it["category"] for it in det["items"]], ["cup"])
+            self.assertTrue(
+                any("sampled 8/12" in r["reason"].lower() for r in det["review_queue"])
+            )

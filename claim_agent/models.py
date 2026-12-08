@@ -266,6 +266,9 @@ class Book(BaseModel):
     spine_measurement: SpineMeasurement | None = Field(
         default=None, exclude_if=lambda measurement: measurement is None
     )
+    duplicate_review_excluded: bool = Field(
+        default=False, exclude_if=lambda flag: not flag
+    )
 
 
 class Dimensions(BaseModel):

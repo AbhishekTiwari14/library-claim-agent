@@ -1,7 +1,21 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Verified timeout recovery, minimal/zero thinking budget, `gemini-3.5-flash` fallback (`D-023`), cached `/detect-items` reuse (`claim_agent/items.py`), explicit incomplete-inventory UX (`claim_agent/packet.py`, `static/index.html`, `static/sweep.js`), and isolated 49-frame `d5579853` replay (`data/claims.sqlite3` baseline untouched). Full `unittest` suite passes (`81` tests in `144.792 s`), along with Ruff (`36` files), mypy (`0` issues in `36` source files), and `node --check claim_agent/static/sweep.js`.
+**Status:** Final submission freeze candidate (`D-024`): intra-frame & cross-frame duplicate suppression, unaligned cross-frame duplicate exclusion from financial totals (`claim_agent/models.py`, `vision.py`, `reconciliation.py`, `pricing.py`, `packet.py`), and SIFT/item CPU latency reductions (`claim_agent/alignment.py`, `items.py`). Cached `d5579853` replay runs end-to-end in `33.688 s` (`13` physical books, `0` duplicates, `0` FPs, `INR 1254.00` new / `INR 116.00` used). Full `unittest` suite passes (`84` tests in `140.503 s`), along with Ruff (`36` files), mypy (`0` issues in `36` source files), and `node --check claim_agent/static/sweep.js`.
+
+## Final submission polish (`D-024` — Duplicate financial protection & `< 240 s` latency)
+
+1. **Duplicate elimination & safe financial exclusion (`claim_agent/models.py`, `vision.py`, `reconciliation.py`, `pricing.py`, `packet.py`):**
+   - Merged overlapping intra-frame same-title detections in `validate_frame_inventory` (`_same_frame_duplicate_book`: `IoU >= 0.35` or containment `>= 0.55` when normalized titles match, while preserving side-by-side identical books at `IoU = 0.0`).
+   - Tightened `_titles_same_work` in `reconciliation.py` so short single-word titles (like `'INFLUENCE'`) match only leading title prefixes or `>= 0.70` token overlap rather than arbitrary multi-word subsets (`'How to Win Friends & Influence People'`).
+   - Added `Book.duplicate_review_excluded` for unlinked cross-frame matching-title sightings that share zero observed `frame_ref`s: preserves every `Book` and its evidence, emits a duplicate-review warning, skips redundant retailer lookups, and excludes uncertain duplicate value from `Totals`.
+2. **CPU latency optimization (`claim_agent/alignment.py`, `vision.py`, `reconciliation.py`, `items.py`):**
+   - `cProfile` identified `57` full-res `1080x1920` SIFT calls consuming `91.7%` (`51.517 s` of `56.149 s`) of cached `reconcile + detect_items` CPU time. Downscaled `alignment.features` inputs >`960` px (mapping keypoints back into original pixels), replaced SIFT inside `select_representative_frames` with `192 px` FFT thumbnail correlation (`_thumb_overlaps`), switched `_chain_project` callers to lazy `frame_bytes` loading, and bounded non-book YOLO fallback to `8` frames with an explicit incomplete-coverage review note.
+3. **Measured cached `d5579853` replay (`5` cached Vision frames + simulated observed `504` on `0992d6fb`, real Bookscape/Bookchor pricing, baseline `data/claims.sqlite3` untouched):**
+   - Exported books: `17` → **`13`** (`8` identified distinct titles + `5` unidentified IGNOU/occluded spines, `0` duplicates, `0` false positives); non-book items: `9` `Gemini Vision` items; review entries: `59` (with explicit `"Incomplete inventory warning"`).
+   - Corrected totals: `books_replacement_cost = INR 1254.00` (down from `3762.00`), `books_used_value = INR 116.00`, `excluded_from_totals = 20`; `0` missing evidence refs in `export.zip` (`claim_packet.json`, `report.html`, `49` frames).
+   - Stage timings (cached replay total **`33.688 s`** vs `~311.6 s` previous live replay): `reconcile = 11.602 s`, `identify = 0.021 s`, `price = 15.215 s`, `detect_items = 5.847 s`, `price_items = 0.099 s`, `packet = 0.140 s`, `summary = 0.132 s`, `export = 0.632 s` (projected live pipeline ~`194–200 s` with `~160 s` Vision API calls, inside existing `sweep.js` timeouts `210 s` / `110 s` / `45 s` and well below `240 s` / `300 s`).
+   - Added 3 regression tests in `tests/test_vision.py`; `84/84` full `unittest` suite passed in `140.503 s`.
 
 ## Sweep `d5579853` timeout recovery, isolated replay, and Live `record_observation` probe (`D-023`)
 

@@ -17,13 +17,14 @@ from time import monotonic, perf_counter, sleep
 from typing import Literal
 from uuid import UUID, uuid5
 
+import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
-from .alignment import Box, align, features
+from .alignment import Box
 from .book_evidence import panel_like_region
 from .models import Frame, FrameBookBox, Review
-from .pricing import EXCEPTIONAL
+from .pricing import EXCEPTIONAL, title_key
 from .storage import Storage
 
 DEFAULT_VISION_MODEL = "gemini-3.6-flash"
@@ -427,6 +428,34 @@ def _box_iou(a: Box, b: Box) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def _box_containment(a: Box, b: Box) -> float:
+    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = width * height
+    if inter <= 0:
+        return 0.0
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / smaller if smaller > 0 else 0.0
+
+
+def _same_frame_duplicate_book(
+    prior: ValidatedBookProposal, candidate: ValidatedBookProposal
+) -> bool:
+    overlap = _box_iou(prior.box.bbox_xyxy, candidate.box.bbox_xyxy)
+    if overlap >= 0.85:
+        return True
+    if (
+        prior.title
+        and candidate.title
+        and title_key(prior.title) == title_key(candidate.title)
+    ):
+        return (
+            overlap >= 0.35
+            or _box_containment(prior.box.bbox_xyxy, candidate.box.bbox_xyxy) >= 0.55
+        )
+    return False
+
+
 def _richness_score(proposal: ValidatedBookProposal) -> tuple[int, int, int]:
     fields = sum(
         bool(v)
@@ -564,7 +593,7 @@ def validate_frame_inventory(
             (
                 i
                 for i, prior in enumerate(proposals)
-                if _box_iou(prior.box.bbox_xyxy, px_box) >= 0.85
+                if _same_frame_duplicate_book(prior, candidate)
             ),
             None,
         )
@@ -688,6 +717,31 @@ def _frame_clarity_score(
     return score
 
 
+def _thumb_gray(data: bytes) -> np.ndarray:
+    with Image.open(BytesIO(data)) as image:
+        gray = image.convert("L")
+        gray.thumbnail((192, 192), Image.Resampling.BILINEAR)
+        return np.asarray(gray, dtype=np.float64) / 255
+
+
+def _thumb_overlaps(previous: np.ndarray, current: np.ndarray) -> bool:
+    """Fast FFT phase-correlation overlap check without full-frame SIFT computation."""
+    if previous.shape != current.shape or min(previous.shape) < 8:
+        return False
+    h, w = previous.shape
+    window = np.outer(np.hanning(h), np.hanning(w))
+    a = np.fft.fft2((previous - previous.mean()) * window)
+    b = np.fft.fft2((current - current.mean()) * window)
+    cross = b * a.conj()
+    response = np.fft.ifft2(cross / np.maximum(np.abs(cross), 1e-9)).real
+    y, x = np.unravel_index(response.argmax(), response.shape)
+    peak = float(response[y, x])
+    for oy in (-1, 0, 1):
+        for ox in (-1, 0, 1):
+            response[(y + oy) % h, (x + ox) % w] = -np.inf
+    return peak >= 0.10 and peak >= 1.5 * float(response.max())
+
+
 def select_representative_frames(
     frames: Sequence[tuple[Frame, dict, bytes]], budget: int
 ) -> list[tuple[Frame, dict, bytes]]:
@@ -703,16 +757,14 @@ def select_representative_frames(
 
     total = len(pool)
     selected: list[tuple[Frame, dict, bytes]] = []
-    prev_feat: object | None = None
-    feat_cache: dict[UUID, object] = {}
+    prev_thumb: np.ndarray | None = None
+    thumb_cache: dict[UUID, np.ndarray] = {}
 
-    def frame_features(item: tuple[Frame, dict, bytes]) -> object:
+    def frame_thumb(item: tuple[Frame, dict, bytes]) -> np.ndarray:
         frame, _, data = item
-        if frame.id not in feat_cache:
-            feat_cache[frame.id] = features(
-                data, [(0, 0, frame.width_px, frame.height_px)]
-            )
-        return feat_cache[frame.id]
+        if frame.id not in thumb_cache:
+            thumb_cache[frame.id] = _thumb_gray(data)
+        return thumb_cache[frame.id]
 
     for bucket_idx in range(budget):
         start = (bucket_idx * total) // budget
@@ -720,21 +772,21 @@ def select_representative_frames(
         window = pool[start:end]
         if not window:
             continue
-        anchor_feat = prev_feat
+        anchor_thumb = prev_thumb
         best = max(
             window,
             key=lambda item: _frame_clarity_score(
                 item[0],
                 item[1],
                 has_overlap_with_prev=(
-                    anchor_feat is not None
+                    anchor_thumb is not None
                     and len(window) > 1
-                    and align(anchor_feat, frame_features(item)) is not None  # type: ignore[arg-type]
+                    and _thumb_overlaps(anchor_thumb, frame_thumb(item))
                 ),
             ),
         )
         selected.append(best)
-        prev_feat = frame_features(best)
+        prev_thumb = frame_thumb(best)
 
     return selected
 

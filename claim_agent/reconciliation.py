@@ -2,7 +2,7 @@
 
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from threading import Lock
@@ -268,7 +268,11 @@ def _titles_same_work(
     if k1 != k2:
         t1, t2 = k1.split(), k2.split()
         _, ratio = _token_overlap_ratio(t1, t2)
-        if not (set(t1) <= set(t2) or set(t2) <= set(t1) or ratio >= 0.75):
+        shorter, longer = (t1, t2) if len(t1) <= len(t2) else (t2, t1)
+        prefix_match = longer[: len(shorter)] == shorter and (
+            len(shorter) >= 2 or len(shorter[0]) >= 5
+        )
+        if not (ratio >= 0.70 or prefix_match):
             return False
     if author_a and author_b:
         a1, a2 = set(title_key(author_a).split()), set(title_key(author_b).split())
@@ -527,13 +531,14 @@ def _apply_affine_box(box: Box, transform: tuple[float, float, float, float]) ->
 
 
 def _chain_project(
-    ordered_frames: list[tuple[Frame, bytes]],
+    ordered_frames: Sequence[Frame],
     frame_index: dict[UUID, int],
     src_frame: Frame,
     dst_frame: Frame,
     boxes: list[Box],
     step_cache: dict[tuple[int, int], np.ndarray | None],
     feat_cache: dict[int, Features],
+    frame_bytes: Callable[[Frame], bytes],
 ) -> list[Box] | None:
     src_i = frame_index.get(src_frame.id)
     dst_i = frame_index.get(dst_frame.id)
@@ -543,8 +548,10 @@ def _chain_project(
     for idx in range(src_i, dst_i):
         edge = (idx, idx + 1)
         if edge not in step_cache:
-            f_a, d_a = ordered_frames[idx]
-            f_b, d_b = ordered_frames[idx + 1]
+            f_a = ordered_frames[idx]
+            f_b = ordered_frames[idx + 1]
+            d_a = frame_bytes(f_a)
+            d_b = frame_bytes(f_b)
             view_a = ShelfView(f_a, d_a, thumbnail(d_a), [])
             view_b = ShelfView(f_b, d_b, thumbnail(d_b), [])
             same_dim = (f_a.width_px, f_a.height_px) == (f_b.width_px, f_b.height_px)
@@ -831,17 +838,22 @@ def _reconcile_vision_sweep(
             )
         )
 
-    ordered_frames = [
-        (frame, store.evidence_bytes(sweep_id, frame))
-        for frame, _ in store.frame_analyses(sweep_id)
-    ]
-    frame_index = {frame.id: idx for idx, (frame, _) in enumerate(ordered_frames)}
+    ordered_frames = [frame for frame, _ in store.frame_analyses(sweep_id)]
+    frame_index = {frame.id: idx for idx, frame in enumerate(ordered_frames)}
+    byte_cache: dict[UUID, bytes] = {}
+
+    def frame_bytes(f: Frame) -> bytes:
+        if f.id not in byte_cache:
+            byte_cache[f.id] = store.evidence_bytes(sweep_id, f)
+        return byte_cache[f.id]
+
     step_cache: dict[tuple[int, int], np.ndarray | None] = {}
     feat_cache: dict[int, Features] = {}
 
     for frame, data, proposals in vision_result.frame_proposals:
         if not proposals:
             continue
+        byte_cache.setdefault(frame.id, data)
         view = ShelfView(
             frame,
             data,
@@ -885,6 +897,7 @@ def _reconcile_vision_sweep(
                 src_boxes,
                 step_cache,
                 feat_cache,
+                frame_bytes,
             )
             if chained is not None:
                 clipped_pairs = [
@@ -1134,7 +1147,7 @@ def _reconcile_vision_sweep(
         {},
     )
     reviews.extend(exclusion_reviews)
-    books: list[Book] = []
+    kept_tracks: list[_VisionTrack] = []
     for track in tracks:
         if track.book.id in excluded_ids:
             continue
@@ -1149,7 +1162,29 @@ def _reconcile_vision_sweep(
                 )
             )
             continue
-        books.append(track.book)
+        kept_tracks.append(track)
+
+    seen_named: list[tuple[Book, set[str]]] = []
+    books: list[Book] = []
+    for track in kept_tracks:
+        book = track.book
+        track_frames = {obs.frame_ref for obs in book.observations}
+        if book.title is not None and any(
+            _titles_same_work(prev.title, prev.author, book.title, book.author)
+            and not (prev_frames & track_frames)
+            for prev, prev_frames in seen_named
+        ):
+            book.duplicate_review_excluded = True
+            reviews.append(
+                Review(
+                    ref_id=book.id,
+                    reason="Potential duplicate of an unlinked cross-frame sighting with matching title; additional value excluded from financial totals pending duplicate review.",
+                    evidence=book.observations[0] if book.observations else None,
+                )
+            )
+        if book.title is not None:
+            seen_named.append((book, track_frames))
+        books.append(book)
     for book in books:
         book_review = _vision_book_review(book, vision_result)
         if book_review is not None:

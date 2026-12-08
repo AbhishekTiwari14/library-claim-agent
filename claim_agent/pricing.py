@@ -171,6 +171,10 @@ def value_book(
         return updated, [
             "New and used prices are unavailable until the book is identified."
         ]
+    if book.duplicate_review_excluded:
+        return updated, [
+            "Excluded from financial totals pending duplicate physical copy review."
+        ]
     if (country, currency) != ("IN", "INR"):
         return updated, [
             "New and used lookup is currently supported for India/INR sweeps."

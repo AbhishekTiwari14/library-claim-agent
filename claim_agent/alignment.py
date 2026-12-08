@@ -77,22 +77,39 @@ def spread_in_box(
     )
 
 
+SIFT_MAX_EDGE = 960
+
+
 def features(data: bytes, boxes: list[Box]) -> Features:
     with Image.open(BytesIO(data)) as image:
         gray = np.asarray(image.convert("L"))
     h, w = gray.shape
+    scale = SIFT_MAX_EDGE / max(h, w) if max(h, w) > SIFT_MAX_EDGE else 1.0
+    if scale < 1.0:
+        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+        sx, sy = sw / w, sh / h
+        gray = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+    else:
+        sw, sh = w, h
+        sx = sy = 1.0
     x1, y1 = min(b[0] for b in boxes), min(b[1] for b in boxes)
     x2, y2 = max(b[2] for b in boxes), max(b[3] for b in boxes)
     # Include the surrounding shelf and objects in the same field of view.
     pad_x = max(round(w * 0.14), (x2 - x1) // 3)
     pad_y = max(round(h * 0.09), (y2 - y1) // 2)
-    mask = np.zeros(gray.shape, dtype=np.uint8)
-    mask[max(0, y1 - pad_y) : y2 + pad_y, max(0, x1 - pad_x) : x2 + pad_x] = 255
+    mask = np.zeros((sh, sw), dtype=np.uint8)
+    mx1 = max(0, round((x1 - pad_x) * sx))
+    my1 = max(0, round((y1 - pad_y) * sy))
+    mx2 = min(sw, round((x2 + pad_x) * sx))
+    my2 = min(sh, round((y2 + pad_y) * sy))
+    mask[my1:my2, mx1:mx2] = 255
     sift = cv2.SIFT.create(nfeatures=2200, contrastThreshold=0.02)
     keypoints, descriptors = sift.detectAndCompute(gray, mask)
-    return Features(
-        np.asarray([point.pt for point in keypoints], dtype=np.float32), descriptors
-    )
+    pts = np.asarray([point.pt for point in keypoints], dtype=np.float32)
+    if len(pts) and (sx != 1.0 or sy != 1.0):
+        scale_xy = np.asarray([sx, sy], dtype=np.float32)
+        pts = (pts / scale_xy).astype(np.float32)
+    return Features(pts, descriptors)
 
 
 def ratio_matches(left: np.ndarray, right: np.ndarray) -> dict[int, int]:

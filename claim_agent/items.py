@@ -125,6 +125,23 @@ def _book_neighborhood_transform(
     return _fit_neighborhood_box_transform(pairs)
 
 
+DEFAULT_ITEM_FALLBACK_MAX_FRAMES = 8
+
+
+def _fallback_item_frames(
+    store: Storage, analysis: FrameAnalysis, sweep_id: UUID
+) -> tuple[list[Frame], str | None]:
+    frames = store.item_detection_frames(sweep_id)
+    if len(frames) <= DEFAULT_ITEM_FALLBACK_MAX_FRAMES:
+        return frames, None
+    step = (len(frames) - 1) / max(1, DEFAULT_ITEM_FALLBACK_MAX_FRAMES - 1)
+    indices = sorted({round(i * step) for i in range(DEFAULT_ITEM_FALLBACK_MAX_FRAMES)})
+    sampled = [frames[i] for i in indices]
+    return sampled, (
+        f"Local non-book detection sampled {len(sampled)}/{len(frames)} saved frames; non-book coverage may be incomplete."
+    )
+
+
 def _reconcile_vision_items(
     store: Storage,
     sweep_id: UUID,
@@ -134,11 +151,15 @@ def _reconcile_vision_items(
     views: list[ShelfView] = []
     tracks: list[_VisionItemTrack] = []
     reviews: list[Review] = []
-    ordered_frames = [
-        (frame, store.evidence_bytes(sweep_id, frame))
-        for frame in store.item_detection_frames(sweep_id)
-    ]
-    frame_index = {frame.id: idx for idx, (frame, _) in enumerate(ordered_frames)}
+    ordered_frames = store.item_detection_frames(sweep_id)
+    frame_index = {frame.id: idx for idx, frame in enumerate(ordered_frames)}
+    byte_cache: dict[UUID, bytes] = {}
+
+    def frame_bytes(f: Frame) -> bytes:
+        if f.id not in byte_cache:
+            byte_cache[f.id] = store.evidence_bytes(sweep_id, f)
+        return byte_cache[f.id]
+
     books_by_frame = {
         frame.id: props for frame, _, props in vision_result.frame_proposals
     }
@@ -148,6 +169,7 @@ def _reconcile_vision_items(
     for frame, data, proposals in vision_result.item_proposals:
         if not proposals:
             continue
+        byte_cache.setdefault(frame.id, data)
         view = ShelfView(
             frame,
             data,
@@ -182,6 +204,7 @@ def _reconcile_vision_items(
                 src_boxes,
                 step_cache,
                 feat_cache,
+                frame_bytes,
             )
             if chained is not None:
                 for (t_idx, src_box), p_box in zip(needed, chained, strict=True):
@@ -350,7 +373,10 @@ def detect_sweep_items(
     tracks: list[ItemTrack] = []
     reviews: list[Review] = []
     anchor: ShelfView | None = None
-    for frame in store.item_detection_frames(sweep_id):
+    fallback_frames, sampling_note = _fallback_item_frames(store, analysis, sweep_id)
+    if sampling_note:
+        reviews.append(Review(ref_id=sweep_id, reason=sampling_note))
+    for frame in fallback_frames:
         proposals = analysis.analyze(sweep_id, frame.id)["items"]
         if not proposals:
             continue

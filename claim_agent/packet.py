@@ -58,7 +58,11 @@ def item_bounds(
 def calculate_totals(
     books: list[Book], items: list[Item], *, currency: str, market: str
 ) -> Totals:
-    ordinary = [book for book in books if book.status == "identified"]
+    ordinary = [
+        book
+        for book in books
+        if book.status == "identified" and not book.duplicate_review_excluded
+    ]
     ranges = [
         bounds for item in items if (bounds := item_bounds(item, currency, market))
     ]
@@ -74,7 +78,7 @@ def calculate_totals(
             used.append(Decimal(str(book.used_value.amount)))
     return Totals(
         book_count=len(books),
-        books_identified=len(ordinary),
+        books_identified=sum(book.status == "identified" for book in books),
         books_unidentified=sum(b.status == "unidentified" for b in books),
         books_replacement_cost=float(sum(replacement)),
         books_used_value=float(sum(used)),
