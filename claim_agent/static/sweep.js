@@ -878,7 +878,22 @@ byId("new-sweep").onclick = () => {
   lockSettings(false);
   status("capture", "Confirm your country and currency to start.");
   setScreen("setup");
+  void checkVisionReadiness(false);
 };
+
+async function checkVisionReadiness(refresh = false) {
+  const target = byId("vision-readiness");
+  if (!target) return;
+  try {
+    const query = refresh ? "?refresh=true" : "";
+    const data = await request("/api/vision/readiness" + query, {}, 12000);
+    target.textContent = data.message || "Vision readiness checked.";
+  } catch {
+    target.textContent = "Vision readiness check unavailable; capture remains enabled.";
+  }
+}
+
+void checkVisionReadiness(false);
 
 function speakTextFallback(text) {
   try {

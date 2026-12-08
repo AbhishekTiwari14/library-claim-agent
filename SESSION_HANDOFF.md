@@ -1,7 +1,20 @@
 # Session Handoff — Library Contents Claim Agent
 
 **Project:** Cozmo AI take-home assignment — Library Contents Claim Agent  
-**Status:** Final submission freeze + reviewer onboarding audit complete. Fresh-clone Windows setup verified end-to-end in ~`4.3 min` (`git clone` `1.6 s`, `.venv` `36.6 s`, `pip install` `205.3 s`, YOLOv10n download/SHA-256 `3.1 s`, empty-DB startup `4.7–9.4 s`), zero committed secrets/user paths/personal captures, `84/84` `unittest` tests (`140.503 s`), Ruff (`36` files), mypy (`0` issues), and cached `d5579853` replay (`33.688 s`, `13` books, `0` duplicates, `0` FPs, `INR 1254.00` new / `INR 116.00` used).
+**Status:** Resolved `1e11aab1` Vision quota outage (`D-025`): discovered `gemini-3.6-flash` and `gemini-3.5-flash` share the `20` RPD `gemini-3.6-flash` free-tier bucket (`retryDelay ≈ 76,602 s`), benchmarked `gemini-3.1-flash-lite` (`6.8–7.7 s/frame`, `0` hallucinations), implemented multi-step bounded fallback (`GEMINI_VISION_FALLBACK_MODELS=gemini-3.1-flash-lite,gemini-3.5-flash-lite`), added `GET /api/vision/readiness` (`300 s` TTL cache) + Screen 1 status line, and verified isolated `1e11aab1` replay (`12` books, `9` distinct titles, `0` duplicates, `13` non-book items, `INR 1254.00` new / `INR 116.00` used, `161.440 s` live pipeline).
+
+## Sweep `1e11aab1` `429` outage recovery, `gemini-3.1-flash-lite` benchmark, and readiness probe (`D-025`)
+
+1. **Exact `429` root cause & model quota audit (`1e11aab1-7bc6-4337-b703-d6aec93f4a19`):**
+   - Server log (`task-1806.log`) and `1`-token `generateContent` error JSON proved both `gemini-3.6-flash` (`429`) and `gemini-3.5-flash` (`429`) hit `GenerateRequestsPerDayPerProjectPerModel-FreeTier` (`limit: 20`, `quotaDimensions.model = "gemini-3.6-flash"`, `retryDelay = 76,602 s`), confirming `3.5-flash` shares the exhausted `20 RPD` pool with `3.6-flash` (NOT RPM or TPM).
+   - `gemini-2.5-flash-lite` returned `404 NOT_FOUND`, whereas both `gemini-3.1-flash-lite` (`0.46 s`) and `gemini-3.5-flash-lite` (`0.86 s`, `1M` in / `65k` out) returned active quota on separate free-tier buckets.
+   - Controlled 2-frame benchmark of `gemini-3.1-flash-lite` on privacy-safe `1e11aab1` `F07` (`55f9132a`) and `F12` (`f1e976c3`): `6.83 s` (`1559` in / `791` out = `2,350` tok) and `7.65 s` (`1559` in / `933` out = `2,492` tok), `12` accurate book boxes (`9` exact identified titles + `3` conservatively unidentified), `4` accurate non-book items (including `SNITCH`), `0` hallucinations.
+2. **Bounded fallback chain & cached readiness probe (`claim_agent/vision.py`, `api.py`, `static/index.html`, `static/sweep.js`, `.env`, `.env.example`, `Start-LibraryClaimAgent.ps1`):**
+   - Added configurable `GEMINI_VISION_FALLBACK_MODELS=gemini-3.1-flash-lite,gemini-3.5-flash-lite` (keeping `GEMINI_VISION_FALLBACK_MODEL=gemini-3.1-flash-lite` backward-compatible), per-model `RateLimiter` instances, cache isolation, per-observation `model` tracking, zero retries against exhausted models, and explicit partial/fallback warnings.
+   - Added `probe_vision_model`, `check_vision_readiness` (cached `300 s` via `GEMINI_VISION_READINESS_TTL_S`), `GET /api/vision/readiness`, and compact `#vision-readiness` setup readout on Screen 1.
+3. **Isolated `1e11aab1` replay (`data/claims.sqlite3` baseline untouched):**
+   - `/api/vision/readiness` reported `fallback_available` (`gemini-3.1-flash-lite`). Primary `3.6-flash` hit `429` once (`0.43 s`), transitioned cleanly to `gemini-3.1-flash-lite`, processed `6/6` frames (recovering cleanly from one `504`), and completed the full live pipeline in **`161.440 s`** (`reconcile = 136.084 s`, `identify = 0.019 s`, `price = 15.296 s`, `detect_items = 9.308 s`, `price_items = 0.143 s`, `packet = 0.090 s`, `summary = 0.086 s`, `export = 0.414 s`).
+   - Baseline (`Tesseract/YOLO`) -> Replay After (`gemini-3.1-flash-lite`): exported books `5` -> **`12`**, identified titles `0` -> **`9`**, duplicates `0` -> **`0`**, FPs `0` -> **`0`**, non-book items `2` (`bottle`) -> **`13`** (`Gemini Vision`), priced totals `INR 0.00` -> **`INR 1254.00`** new (`Bookscape`) / **`INR 116.00`** used (`Bookchor`), review items `73` -> **`52`** with explicit fallback + `"Incomplete inventory warning"`.
 
 ## Reviewer onboarding & reproducibility audit
 

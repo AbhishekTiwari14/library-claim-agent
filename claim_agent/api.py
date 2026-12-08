@@ -49,6 +49,7 @@ from .pricing import price_sweep
 from .reconciliation import live_excluded_boxes, reconcile_sweep
 from .shelving import measure_shelving
 from .storage import Storage
+from .vision import check_vision_readiness
 from .voice import summary_voice_connection, voice_connection
 
 MAX_FRAME_BYTES = 32 * 1024 * 1024
@@ -60,6 +61,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Library Claim Agent")
     base = "/api/sweeps/{sweep_id}"
     analysis = FrameAnalysis(store)
+
+    @app.get("/api/vision/readiness")
+    def vision_readiness(refresh: bool = False) -> dict:
+        return check_vision_readiness(refresh=refresh)
 
     @app.post(base + "/analysis/{frame_id}")
     def analyze_frame(sweep_id: UUID, frame_id: UUID) -> dict:

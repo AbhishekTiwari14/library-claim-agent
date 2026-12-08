@@ -22,10 +22,12 @@ from claim_agent.india_sources import Offer
 from claim_agent.models import Frame
 from claim_agent.vision import (
     RateLimiter,
+    _reset_readiness_cache,
     norm_box_to_pixels,
     select_representative_frames,
     validate_frame_response,
     vision_fallback_model,
+    vision_fallback_models,
     vision_max_concurrency,
     vision_max_frames,
     vision_model,
@@ -959,7 +961,11 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
         clean_env["GOOGLE_API_KEY"] = "test-key"
         with patch.dict(os.environ, clean_env, clear=True):
             self.assertEqual(vision_model(), "gemini-3.6-flash")
-            self.assertEqual(vision_fallback_model(), "gemini-3.5-flash")
+            self.assertEqual(vision_fallback_model(), "gemini-3.1-flash-lite")
+            self.assertEqual(
+                vision_fallback_models(),
+                ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
+            )
             self.assertEqual(vision_max_frames(), 6)
             self.assertEqual(vision_max_concurrency(), 1)
             self.assertEqual(vision_rpm(), 4.0)
@@ -1057,6 +1063,7 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
         }
         clean_env["GOOGLE_API_KEY"] = "test-key"
+        clean_env["GEMINI_VISION_FALLBACK_MODEL"] = "gemini-3.1-flash-lite"
         img1 = solid_book_image(800, 600, "FB1")
         img2 = solid_book_image(800, 600, "FB2")
         img3 = solid_book_image(800, 600, "FB3")
@@ -1168,8 +1175,8 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                 [
                     ("gemini-3.6-flash", 0.0),
                     ("gemini-3.6-flash", 15.0),
-                    ("gemini-3.5-flash", 15.0),
-                    ("gemini-3.5-flash", 30.0),
+                    ("gemini-3.1-flash-lite", 15.0),
+                    ("gemini-3.1-flash-lite", 30.0),
                 ],
             )
             by_title = {b["title"]: b for b in rec["books"]}
@@ -1180,20 +1187,21 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                 by_title["Deep Work"]["observations"][0]["model"], "gemini-3.6-flash"
             )
             self.assertEqual(
-                by_title["Clean Code"]["spine_reading"]["model"], "gemini-3.5-flash"
+                by_title["Clean Code"]["spine_reading"]["model"],
+                "gemini-3.1-flash-lite",
             )
             self.assertEqual(
                 by_title["The Alchemist"]["observations"][0]["model"],
-                "gemini-3.5-flash",
+                "gemini-3.1-flash-lite",
             )
             by_cat = {it["category"]: it for it in det["items"]}
             self.assertEqual(by_cat["cup"]["model"], "gemini-3.6-flash")
             self.assertEqual(
                 by_cat["cup"]["observations"][0]["model"], "gemini-3.6-flash"
             )
-            self.assertEqual(by_cat["computer mouse"]["model"], "gemini-3.5-flash")
+            self.assertEqual(by_cat["computer mouse"]["model"], "gemini-3.1-flash-lite")
             self.assertTrue(
-                any("gemini-3.5-flash" in r["reason"] for r in rec["review_queue"])
+                any("gemini-3.1-flash-lite" in r["reason"] for r in rec["review_queue"])
             )
 
     def test_exhausted_primary_and_fallback_avoid_retries_and_warn_cleanly(self):
@@ -1305,6 +1313,7 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
         }
         clean_env["GOOGLE_API_KEY"] = "test-key"
+        clean_env["GEMINI_VISION_FALLBACK_MODEL"] = "gemini-3.1-flash-lite"
         with (
             TemporaryDirectory() as tmp,
             patch.dict(os.environ, clean_env, clear=True),
@@ -1332,8 +1341,8 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                 calls,
                 [
                     ("gemini-3.6-flash", 0.0),
-                    ("gemini-3.5-flash", 0.0),
-                    ("gemini-3.5-flash", 15.0),
+                    ("gemini-3.1-flash-lite", 0.0),
+                    ("gemini-3.1-flash-lite", 15.0),
                 ],
             )
             self.assertLess(now, 25.0)
@@ -1427,6 +1436,7 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
         }
         clean_env["GOOGLE_API_KEY"] = "test-key"
+        clean_env["GEMINI_VISION_FALLBACK_MODEL"] = "gemini-3.1-flash-lite"
         clean_env["GEMINI_VISION_DEADLINE_S"] = "65"
         with (
             TemporaryDirectory() as tmp,
@@ -1466,8 +1476,8 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
                     ("gemini-3.6-flash", 0, 0.0),
                     ("gemini-3.6-flash", 1, 15.0),
                     ("gemini-3.6-flash", 1, 30.0),
-                    ("gemini-3.5-flash", 1, 35.0),
-                    ("gemini-3.5-flash", 2, 50.0),
+                    ("gemini-3.1-flash-lite", 1, 35.0),
+                    ("gemini-3.1-flash-lite", 2, 50.0),
                 ],
             )
             self.assertEqual(
@@ -1476,10 +1486,11 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             )
             by_title = {b["title"]: b for b in rec["books"]}
             self.assertEqual(
-                by_title["Deep Work"]["spine_reading"]["model"], "gemini-3.6-flash"
+                by_title["Clean Code"]["spine_reading"]["model"],
+                "gemini-3.1-flash-lite",
             )
             self.assertEqual(
-                by_title["Clean Code"]["spine_reading"]["model"], "gemini-3.5-flash"
+                by_title["Deep Work"]["spine_reading"]["model"], "gemini-3.6-flash"
             )
             self.assertEqual(
                 {it["category"] for it in det["items"]}, {"cup", "computer mouse"}
@@ -1883,3 +1894,240 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             self.assertTrue(
                 any("sampled 8/12" in r["reason"].lower() for r in det["review_queue"])
             )
+
+    def test_multi_step_fallback_chain_preserves_partial_results_and_skips_exhausted_models(
+        self,
+    ):
+        imgs = [solid_book_image(800, 600, f"MC{i}") for i in range(4)]
+        calls: list[tuple[str, int]] = []
+        payloads = {
+            imgs[0]: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 100, 800, 280],
+                            "title": "Primary Book",
+                            "author": None,
+                            "verbatim_text": "Primary Book",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+            imgs[1]: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 300, 800, 480],
+                            "title": "Fallback One Book",
+                            "author": None,
+                            "verbatim_text": "Fallback One Book",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+            imgs[2]: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 500, 800, 680],
+                            "title": "Fallback Two Book",
+                            "author": None,
+                            "verbatim_text": "Fallback Two Book",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+            imgs[3]: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [120, 690, 800, 860],
+                            "title": "Final Backup Book",
+                            "author": None,
+                            "verbatim_text": "Final Backup Book",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+
+        def fake_vision(data, *, model, api_key, timeout_s):
+            idx = imgs.index(data)
+            calls.append((model, idx))
+            if model == "gemini-3.6-flash" and idx >= 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            if model == "gemini-3.1-flash-lite" and idx >= 2:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            return payloads[data], {"total_tokens": 200}
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env["GOOGLE_API_KEY"] = "test-key"
+        clean_env["GEMINI_VISION_RPM"] = "60"
+        clean_env["GEMINI_VISION_FALLBACK_MODELS"] = (
+            "gemini-3.1-flash-lite,gemini-3.5-flash-lite"
+        )
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=fake_vision,
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            s1 = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + s1["id"]
+            for idx, im in enumerate(imgs):
+                self._upload(client, base, idx, im, [LEFT])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=8)).isoformat(),
+                    "duration_s": 8.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+
+            # Exhausted primary (at idx 1) and exhausted 3.1-flash-lite (at idx 2) are never retried on idx 3!
+            self.assertEqual(
+                calls,
+                [
+                    ("gemini-3.6-flash", 0),
+                    ("gemini-3.6-flash", 1),
+                    ("gemini-3.1-flash-lite", 1),
+                    ("gemini-3.1-flash-lite", 2),
+                    ("gemini-3.5-flash-lite", 2),
+                    ("gemini-3.5-flash-lite", 3),
+                ],
+            )
+            by_title = {b["title"]: b for b in rec["books"]}
+            self.assertEqual(
+                set(by_title),
+                {
+                    "Primary Book",
+                    "Fallback One Book",
+                    "Fallback Two Book",
+                    "Final Backup Book",
+                },
+            )
+            self.assertEqual(
+                by_title["Primary Book"]["spine_reading"]["model"], "gemini-3.6-flash"
+            )
+            self.assertEqual(
+                by_title["Fallback One Book"]["spine_reading"]["model"],
+                "gemini-3.1-flash-lite",
+            )
+            self.assertEqual(
+                by_title["Fallback Two Book"]["spine_reading"]["model"],
+                "gemini-3.5-flash-lite",
+            )
+            self.assertEqual(
+                by_title["Final Backup Book"]["spine_reading"]["model"],
+                "gemini-3.5-flash-lite",
+            )
+            self.assertTrue(
+                any(
+                    "gemini-3.1-flash-lite" in r["reason"]
+                    and "gemini-3.5-flash-lite" in r["reason"]
+                    for r in rec["review_queue"]
+                )
+            )
+
+    def test_vision_readiness_distinguishes_states_and_caches_probe_quota(self):
+        probe_calls: list[str] = []
+        clock = 100.0
+
+        def fake_monotonic() -> float:
+            return clock
+
+        responses: dict[str, tuple[str, str | None]] = {
+            "gemini-3.6-flash": (
+                "quota_exhausted",
+                "gemini-3.6-flash quota exhausted (429).",
+            ),
+            "gemini-3.1-flash-lite": ("available", None),
+            "gemini-3.5-flash-lite": ("available", None),
+        }
+
+        def fake_probe(model: str, *, api_key: str, timeout_s: float = 10.0):
+            probe_calls.append(model)
+            return responses[model]
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            _reset_readiness_cache()
+            unconf = client.get("/api/vision/readiness").raise_for_status().json()
+            self.assertEqual(unconf["status"], "unconfigured")
+            self.assertEqual(probe_calls, [])
+
+        clean_env["GOOGLE_API_KEY"] = "test-key"
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("claim_agent.vision.monotonic", side_effect=fake_monotonic),
+            patch("claim_agent.vision.probe_vision_model", side_effect=fake_probe),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            _reset_readiness_cache()
+            fb = client.get("/api/vision/readiness").raise_for_status().json()
+            self.assertEqual(fb["status"], "fallback_available")
+            self.assertEqual(fb["active_model"], "gemini-3.1-flash-lite")
+            self.assertFalse(fb["cached"])
+            # Stops immediately after first available fallback without probing secondary lite model!
+            self.assertEqual(probe_calls, ["gemini-3.6-flash", "gemini-3.1-flash-lite"])
+
+            # Repeated readiness check within TTL hits memory cache with zero extra API probes.
+            fb_cached = client.get("/api/vision/readiness").raise_for_status().json()
+            self.assertTrue(fb_cached["cached"])
+            self.assertEqual(len(probe_calls), 2)
+
+            # When all models hit 429, refresh=true reports quota_exhausted cleanly.
+            responses["gemini-3.1-flash-lite"] = ("quota_exhausted", "3.1 exhausted")
+            responses["gemini-3.5-flash-lite"] = ("quota_exhausted", "3.5 exhausted")
+            exhausted = (
+                client.get("/api/vision/readiness?refresh=true")
+                .raise_for_status()
+                .json()
+            )
+            self.assertEqual(exhausted["status"], "quota_exhausted")
+            self.assertIsNone(exhausted["active_model"])
+
+            # When primary is unavailable (404/timeout) and all fallbacks unavailable, reports unavailable.
+            responses["gemini-3.6-flash"] = ("unavailable", "HTTP 503")
+            responses["gemini-3.1-flash-lite"] = ("unavailable", "HTTP 503")
+            responses["gemini-3.5-flash-lite"] = ("unavailable", "HTTP 503")
+            unavail = (
+                client.get("/api/vision/readiness?refresh=true")
+                .raise_for_status()
+                .json()
+            )
+            self.assertEqual(unavail["status"], "unavailable")
+
+            # Normal recovery sets status=available and probes only primary model.
+            probe_calls.clear()
+            responses["gemini-3.6-flash"] = ("available", None)
+            avail = (
+                client.get("/api/vision/readiness?refresh=true")
+                .raise_for_status()
+                .json()
+            )
+            self.assertEqual(avail["status"], "available")
+            self.assertEqual(avail["active_model"], "gemini-3.6-flash")
+            self.assertEqual(probe_calls, ["gemini-3.6-flash"])

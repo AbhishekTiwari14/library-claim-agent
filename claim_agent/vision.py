@@ -28,7 +28,9 @@ from .pricing import EXCEPTIONAL, title_key
 from .storage import Storage
 
 DEFAULT_VISION_MODEL = "gemini-3.6-flash"
-DEFAULT_VISION_FALLBACK_MODEL = "gemini-3.5-flash"
+DEFAULT_VISION_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_VISION_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
+DEFAULT_READINESS_TTL_S = 300.0
 DEFAULT_MAX_FRAMES = 6
 DEFAULT_CONCURRENCY = 1
 DEFAULT_RPM = 4.0
@@ -249,15 +251,30 @@ def vision_model() -> str:
     )
 
 
-def vision_fallback_model() -> str | None:
+def vision_fallback_models() -> tuple[str, ...]:
+    """Return bounded, deduplicated fallback vision models in priority order."""
     primary = vision_model()
-    if "GEMINI_VISION_FALLBACK_MODEL" not in os.environ:
-        candidate = DEFAULT_VISION_FALLBACK_MODEL
+    raw_list = os.environ.get("GEMINI_VISION_FALLBACK_MODELS")
+    if raw_list is not None:
+        raw_items = [item.strip() for item in raw_list.split(",")]
+    elif "GEMINI_VISION_FALLBACK_MODEL" in os.environ:
+        raw_items = [os.environ["GEMINI_VISION_FALLBACK_MODEL"].strip()]
     else:
-        candidate = os.environ["GEMINI_VISION_FALLBACK_MODEL"].strip()
-    if not candidate or candidate.casefold() in _PLACEHOLDERS or candidate == primary:
-        return None
-    return candidate
+        raw_items = list(DEFAULT_VISION_FALLBACK_MODELS)
+    cleaned: list[str] = []
+    for item in raw_items:
+        if not item or item.casefold() in _PLACEHOLDERS or item == primary:
+            continue
+        if item not in cleaned:
+            cleaned.append(item)
+        if len(cleaned) >= 3:
+            break
+    return tuple(cleaned)
+
+
+def vision_fallback_model() -> str | None:
+    models = vision_fallback_models()
+    return models[0] if models else None
 
 
 def vision_enabled() -> bool:
@@ -308,6 +325,125 @@ def vision_request_timeout_s() -> float:
 
 def vision_deadline_s() -> float:
     return _bounded_float("GEMINI_VISION_DEADLINE_S", DEFAULT_DEADLINE_S, 5.0, 240.0)
+
+
+def vision_readiness_ttl_s() -> float:
+    return _bounded_float(
+        "GEMINI_VISION_READINESS_TTL_S", DEFAULT_READINESS_TTL_S, 0.0, 3600.0
+    )
+
+
+_READINESS_LOCK = Lock()
+_READINESS_CACHE: tuple[tuple[str, tuple[str, ...]], float, dict] | None = None
+
+
+def _reset_readiness_cache() -> None:
+    global _READINESS_CACHE
+    with _READINESS_LOCK:
+        _READINESS_CACHE = None
+
+
+def probe_vision_model(
+    model: str, *, api_key: str, timeout_s: float = 10.0
+) -> tuple[Literal["available", "quota_exhausted", "unavailable"], str | None]:
+    """Run a 1-token generateContent probe to verify actual generation quota and availability."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=max(1000, int(timeout_s * 1000)),
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+    try:
+        client.models.generate_content(
+            model=model,
+            contents="ok",
+            config=types.GenerateContentConfig(max_output_tokens=1, temperature=0.0),
+        )
+        return "available", None
+    except Exception as exc:  # noqa: BLE001 - SDK raises transport and API error subclasses.
+        status_code = _error_status_code(exc)
+        if _is_quota_error(exc) or status_code == 429:
+            return "quota_exhausted", f"{model} quota exhausted (429)."
+        status_note = (
+            f"HTTP {status_code}" if status_code is not None else type(exc).__name__
+        )
+        return "unavailable", f"{model} unavailable ({status_note})."
+
+
+def check_vision_readiness(*, refresh: bool = False) -> dict:
+    """Return cached or freshly probed Gemini Vision readiness without wasting quota."""
+    global _READINESS_CACHE
+    if os.environ.get("GEMINI_VISION_ENABLED", "").strip().casefold() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return {
+            "status": "disabled",
+            "active_model": None,
+            "models": [],
+            "cached": False,
+            "message": "Gemini Vision disabled by configuration; local YOLOv10n + OCR fallback active.",
+        }
+    key = api_key()
+    if not key:
+        return {
+            "status": "unconfigured",
+            "active_model": None,
+            "models": [],
+            "cached": False,
+            "message": "No Gemini API key configured; capture continues with local YOLOv10n + OCR fallback.",
+        }
+
+    chain = (vision_model(), *vision_fallback_models())
+    cache_sig = (hashlib.sha256(key.encode("utf-8")).hexdigest()[:12], chain)
+    ttl = vision_readiness_ttl_s()
+    now = monotonic()
+    if not refresh and ttl > 0:
+        with _READINESS_LOCK:
+            if _READINESS_CACHE is not None:
+                prev_sig, checked_at, cached_payload = _READINESS_CACHE
+                if prev_sig == cache_sig and (now - checked_at) < ttl:
+                    return {**cached_payload, "cached": True}
+
+    probed: list[dict[str, str | None]] = []
+    active_model: str | None = None
+    for cand in chain:
+        state, detail = probe_vision_model(cand, api_key=key)
+        probed.append({"model": cand, "status": state, "detail": detail})
+        if state == "available":
+            active_model = cand
+            break
+
+    if active_model == chain[0]:
+        status_value = "available"
+        message = f"Gemini Vision ready ({active_model})."
+    elif active_model is not None:
+        status_value = "fallback_available"
+        cause = probed[0].get("detail") or f"{chain[0]} unavailable"
+        message = f"Primary vision {cause} Fallback {active_model} is available."
+    elif any(entry["status"] == "quota_exhausted" for entry in probed):
+        status_value = "quota_exhausted"
+        message = "All configured Gemini Vision models are quota exhausted; sweeps will use local YOLOv10n + OCR fallback."
+    else:
+        status_value = "unavailable"
+        message = "Configured Gemini Vision models are currently unavailable; sweeps will use local YOLOv10n + OCR fallback."
+
+    payload = {
+        "status": status_value,
+        "active_model": active_model,
+        "models": probed,
+        "cached": False,
+        "message": message,
+    }
+    with _READINESS_LOCK:
+        _READINESS_CACHE = (cache_sig, monotonic(), payload)
+    return payload
 
 
 class RateLimiter:
@@ -909,11 +1045,10 @@ def analyze_sweep_with_vision(
         for frame, analysis in rows
     ]
     selected = select_representative_frames(all_frames, vision_max_frames())
-    fallback_model = vision_fallback_model()
+    fallback_chain = list(vision_fallback_models())
+    model_chain = [model_name, *fallback_chain]
     rpm = vision_rpm()
-    limiters: dict[str, RateLimiter] = {model_name: RateLimiter(rpm)}
-    if fallback_model:
-        limiters[fallback_model] = RateLimiter(rpm)
+    limiters: dict[str, RateLimiter] = {cand: RateLimiter(rpm) for cand in model_chain}
     deadline = monotonic() + vision_deadline_s()
     key_secret = api_key()
     req_timeout = vision_request_timeout_s()
@@ -932,8 +1067,7 @@ def analyze_sweep_with_vision(
         ],
     ] = {}
     errors: list[tuple[Frame, str]] = []
-    primary_exhausted_msg: str | None = None
-    fallback_exhausted_msg: str | None = None
+    exhausted_msg: dict[str, str] = {}
     unavailable_reason: dict[str, str] = {}
     consecutive_errors: dict[str, int] = {}
     fallback_used = False
@@ -982,18 +1116,12 @@ def analyze_sweep_with_vision(
     def _call_model(
         frame: Frame, data: bytes, target_model: str, ckey: str
     ) -> tuple[Literal["ok", "quota", "error"], str | None]:
-        nonlocal primary_exhausted_msg, fallback_exhausted_msg
         limiter = limiters[target_model]
         last_exc: Exception | None = None
         for _attempt in range(2):
             with state_lock:
-                if target_model == model_name and primary_exhausted_msg is not None:
-                    return "quota", primary_exhausted_msg
-                if (
-                    target_model == fallback_model
-                    and fallback_exhausted_msg is not None
-                ):
-                    return "quota", fallback_exhausted_msg
+                if (quota_stop := exhausted_msg.get(target_model)) is not None:
+                    return "quota", quota_stop
                 if (unavail := unavailable_reason.get(target_model)) is not None:
                     return "error", unavail
             if monotonic() >= deadline:
@@ -1059,10 +1187,7 @@ def analyze_sweep_with_vision(
                         status_code,
                     )
                     with state_lock:
-                        if target_model == model_name:
-                            primary_exhausted_msg = msg
-                        else:
-                            fallback_exhausted_msg = msg
+                        exhausted_msg[target_model] = msg
                     return "quota", msg
                 _LOG.warning(
                     "Gemini Vision request failed (%s, %s, status=%s)",
@@ -1098,91 +1223,68 @@ def analyze_sweep_with_vision(
     def process_frame(item: tuple[Frame, dict, bytes]) -> None:
         nonlocal fallback_used
         frame, _, data = item
-        primary_ckey = cache_key(frame.sha256, model_name)
-        with _CACHE_LOCK:
-            cached_primary = store.cached_vision(primary_ckey)
-        if _try_cache(frame, data, cached_primary, model_name):
-            return
-
-        with state_lock:
-            primary_exhausted = primary_exhausted_msg
-            primary_unavail = unavailable_reason.get(model_name)
-        if fallback_model:
-            fallback_ckey = cache_key(frame.sha256, fallback_model)
+        for cand in model_chain:
+            ckey = cache_key(frame.sha256, cand)
             with _CACHE_LOCK:
-                cached_fb = store.cached_vision(fallback_ckey)
-            if _try_cache(frame, data, cached_fb, fallback_model):
-                with state_lock:
-                    fallback_used = True
+                cached = store.cached_vision(ckey)
+            if _try_cache(frame, data, cached, cand):
+                if cand != model_name:
+                    with state_lock:
+                        fallback_used = True
                 return
 
-        if reuse_legacy_books and _fallback_legacy(
-            frame,
-            data,
-            model_name
-            if (primary_exhausted is None and primary_unavail is None)
-            else None,
-            fallback_model
-            if (primary_exhausted is not None or primary_unavail is not None)
-            else None,
-        ):
-            return
+        if reuse_legacy_books:
+            with state_lock:
+                primary_failed = (model_name in exhausted_msg) or (
+                    model_name in unavailable_reason
+                )
+            legacy_order = (
+                (*fallback_chain, model_name)
+                if primary_failed
+                else (model_name, *fallback_chain)
+            )
+            if _fallback_legacy(frame, data, *legacy_order):
+                return
 
         if cache_only:
             return
 
-        primary_err: str | None = primary_exhausted or primary_unavail
-        if primary_err is None:
-            outcome, outcome_msg = _call_model(frame, data, model_name, primary_ckey)
+        failure_notes: list[str] = []
+        for idx, cand in enumerate(model_chain):
+            ckey = cache_key(frame.sha256, cand)
+            with state_lock:
+                stop_msg = exhausted_msg.get(cand) or unavailable_reason.get(cand)
+            if stop_msg is not None:
+                failure_notes.append(f"{cand}: {stop_msg}")
+                continue
+            if idx > 0:
+                with state_lock:
+                    fallback_used = True
+            outcome, outcome_msg = _call_model(frame, data, cand, ckey)
             if outcome == "ok":
                 return
             with state_lock:
-                primary_unavail = unavailable_reason.get(model_name)
-            if outcome == "error" and primary_unavail is None:
-                if not _fallback_legacy(frame, data, model_name):
+                tripped_unavail = unavailable_reason.get(cand)
+            if outcome == "error" and tripped_unavail is None:
+                if not _fallback_legacy(frame, data, cand):
                     errors.append(
-                        (frame, outcome_msg or "Gemini Vision request failed.")
+                        (
+                            frame,
+                            outcome_msg or f"Gemini Vision ({cand}) request failed.",
+                        )
                     )
                 return
-            primary_err = outcome_msg or primary_unavail
+            failure_notes.append(
+                f"{cand}: {outcome_msg or tripped_unavail or 'unavailable'}"
+            )
 
-        if not fallback_model:
-            if not _fallback_legacy(frame, data, model_name):
-                errors.append(
-                    (frame, primary_err or "Stopped after Gemini Vision failure.")
-                )
-            return
-
-        fallback_ckey = cache_key(frame.sha256, fallback_model)
-        with _CACHE_LOCK:
-            cached_fb = store.cached_vision(fallback_ckey)
-        if _try_cache(frame, data, cached_fb, fallback_model):
-            with state_lock:
-                fallback_used = True
-            return
-
-        with state_lock:
-            fb_stop = fallback_exhausted_msg or unavailable_reason.get(fallback_model)
-        if fb_stop is not None:
-            if not _fallback_legacy(frame, data, fallback_model, model_name):
-                errors.append(
-                    (
-                        frame,
-                        f"Stopped after primary ({model_name}) and fallback ({fallback_model}) failed: {fb_stop}",
-                    )
-                )
-            return
-
-        with state_lock:
-            fallback_used = True
-        fb_outcome, fb_msg = _call_model(frame, data, fallback_model, fallback_ckey)
-        if fb_outcome == "ok":
-            return
-        if not _fallback_legacy(frame, data, fallback_model, model_name):
+        if not _fallback_legacy(frame, data, *reversed(model_chain)):
             errors.append(
                 (
                     frame,
-                    f"Primary ({model_name}) failed ({primary_err}) and fallback ({fallback_model}) failed: {fb_msg}",
+                    "All configured Gemini Vision models failed ("
+                    + "; ".join(failure_notes)
+                    + ").",
                 )
             )
 
@@ -1228,15 +1330,14 @@ def analyze_sweep_with_vision(
             )
         )
 
-    quota_hit = (primary_exhausted_msg is not None) or (
-        fallback_exhausted_msg is not None
-    )
+    quota_hit = bool(exhausted_msg)
     succeeded = len(ordered_proposals)
     failed = len(selected) - succeeded
+    used_fallbacks = [m for m in models_used if m != model_name]
     used_fb_model = (
-        fallback_model
-        if fallback_model and (fallback_used or fallback_model in models_used)
-        else None
+        used_fallbacks[-1]
+        if used_fallbacks
+        else (fallback_chain[0] if (fallback_used and fallback_chain) else None)
     )
     if cache_only and succeeded == 0:
         return VisionSweepResult(
@@ -1280,21 +1381,23 @@ def analyze_sweep_with_vision(
     )
     summary_warning: str | None = None
     primary_cause = (
-        primary_exhausted_msg
+        exhausted_msg.get(model_name)
         or unavailable_reason.get(model_name)
         or "quota or request failures"
     )
+    tried_fallbacks = used_fallbacks or ([used_fb_model] if used_fb_model else [])
     if failed > 0:
         summary_warning = f"Processed {succeeded}/{len(selected)} representative frames; {failed} failed or skipped."
-        if used_fb_model:
+        if tried_fallbacks:
             summary_warning += (
                 f" Primary model {model_name} failed ({primary_cause}); "
-                f"fallback model {used_fb_model} also failed or stopped."
+                f"fallback model(s) {', '.join(tried_fallbacks)} also failed or stopped."
             )
-    elif used_fb_model:
+    elif used_fallbacks:
+        fb_label = ", ".join(used_fallbacks)
         summary_warning = (
             f"Primary Gemini Vision model {model_name} failed ({primary_cause}); "
-            f"transitioned once to fallback model {used_fb_model} "
+            f"transitioned cleanly to fallback model {fb_label} "
             f"({succeeded}/{len(selected)} representative frames processed)."
         )
     return VisionSweepResult(
