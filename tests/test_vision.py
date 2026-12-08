@@ -6,6 +6,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -20,9 +21,14 @@ from claim_agent.api import create_app
 from claim_agent.india_sources import Offer
 from claim_agent.models import Frame
 from claim_agent.vision import (
+    RateLimiter,
     norm_box_to_pixels,
     select_representative_frames,
     validate_frame_response,
+    vision_max_concurrency,
+    vision_max_frames,
+    vision_model,
+    vision_rpm,
 )
 
 NOVEL = "The Alchemist"
@@ -941,3 +947,102 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             )
             self.assertLessEqual(lookup_calls, 7)
             self.assertLess(val["processing_ms"], 3000.0)
+
+    def test_default_vision_config_and_rate_limiter_spaces_requests_including_retries(
+        self,
+    ):
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GEMINI_VISION_")
+        }
+        clean_env["GOOGLE_API_KEY"] = "test-key"
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(vision_model(), "gemini-3.6-flash")
+            self.assertEqual(vision_max_frames(), 6)
+            self.assertEqual(vision_max_concurrency(), 1)
+            self.assertEqual(vision_rpm(), 4.0)
+            limiter = RateLimiter(vision_rpm())
+            self.assertEqual(limiter._min_interval, 15.0)
+
+            now = 0.0
+            call_times: list[float] = []
+            sleep_durations: list[float] = []
+            img1 = solid_book_image(800, 600, "R1")
+            img2 = solid_book_image(800, 600, "R2")
+
+            def fake_monotonic() -> float:
+                return now
+
+            def fake_sleep(seconds: float) -> None:
+                nonlocal now
+                sleep_durations.append(seconds)
+                now += max(0.0, seconds)
+
+            payload_1 = json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 100, 800, 300],
+                            "title": "Deep Work",
+                            "author": "Cal Newport",
+                            "verbatim_text": "Deep Work Cal Newport",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            )
+            payload_2 = json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [150, 320, 800, 520],
+                            "title": "Clean Code",
+                            "author": "Robert Martin",
+                            "verbatim_text": "Clean Code Robert Martin",
+                            "status": "identified",
+                        }
+                    ],
+                    "items": [],
+                }
+            )
+
+            def fake_vision(data, *, model, api_key, timeout_s):
+                nonlocal now
+                call_times.append(now)
+                if len(call_times) == 1:
+                    now += 1.5
+                    raise TimeoutError("transient upstream timeout")
+                now += 2.0
+                return (payload_1 if data == img1 else payload_2), {"total_tokens": 300}
+
+            with (
+                TemporaryDirectory() as tmp,
+                patch("claim_agent.vision.monotonic", side_effect=fake_monotonic),
+                patch("claim_agent.vision.sleep", side_effect=fake_sleep),
+                patch(
+                    "claim_agent.vision.generate_frame_vision_json",
+                    side_effect=fake_vision,
+                ),
+                TestClient(create_app(Path(tmp))) as client,
+            ):
+                sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+                base = "/api/sweeps/" + sweep["id"]
+                self._upload(client, base, 0, img1, [(80, 100, 220, 480)])
+                self._upload(client, base, 1, img2, [(230, 90, 370, 490)])
+                client.post(
+                    base + "/complete",
+                    json={
+                        "ended_at": (EPOCH + timedelta(seconds=6)).isoformat(),
+                        "duration_s": 6.0,
+                    },
+                ).raise_for_status()
+                rec = client.post(base + "/reconcile").raise_for_status().json()
+                self.assertEqual(len(rec["books"]), 2)
+                self.assertEqual(len(call_times), 3)
+                intervals = [b - a for a, b in pairwise(call_times)]
+                self.assertTrue(
+                    all(gap >= 15.0 for gap in intervals),
+                    f"Expected >= 15.0s intervals including retry, got {call_times}",
+                )
+                self.assertEqual(call_times, [0.0, 15.0, 30.0])
+                self.assertTrue(any(d >= 13.0 for d in sleep_durations))

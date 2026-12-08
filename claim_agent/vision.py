@@ -28,7 +28,7 @@ from .storage import Storage
 DEFAULT_VISION_MODEL = "gemini-3.6-flash"
 DEFAULT_MAX_FRAMES = 6
 DEFAULT_CONCURRENCY = 1
-DEFAULT_RPM = 6.0
+DEFAULT_RPM = 4.0
 DEFAULT_REQUEST_TIMEOUT_S = 35.0
 DEFAULT_DEADLINE_S = 110.0
 
@@ -309,8 +309,16 @@ class RateLimiter:
                 return False
             target = max(now, self._next_at)
             self._next_at = target + self._min_interval
-        if wait_s > 0:
-            sleep(wait_s)
+        for _ in range(8):
+            now_wait = monotonic()
+            remaining = target - now_wait
+            if remaining <= 0:
+                break
+            if now_wait + remaining >= deadline:
+                return False
+            sleep(remaining)
+            if monotonic() <= now_wait:
+                break
         return monotonic() < deadline
 
 
@@ -874,16 +882,25 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                     errors.append((frame, "Stopped after Gemini API quota/rate limit."))
                 return
 
-        if not limiter.acquire(deadline):
-            if not _fallback_legacy():
-                errors.append((frame, "Skipped before Gemini request timeout budget."))
-            return
-
         last_exc: Exception | None = None
         for attempt in range(2):
             if monotonic() >= deadline:
                 if not _fallback_legacy():
-                    errors.append((frame, "Gemini Vision deadline exceeded."))
+                    msg = (
+                        f"Gemini Vision request failed: {type(last_exc).__name__}."
+                        if last_exc is not None
+                        else "Gemini Vision deadline exceeded."
+                    )
+                    errors.append((frame, msg))
+                return
+            if not limiter.acquire(deadline):
+                if not _fallback_legacy():
+                    msg = (
+                        f"Gemini Vision request failed: {type(last_exc).__name__}."
+                        if last_exc is not None
+                        else "Skipped before Gemini request timeout budget."
+                    )
+                    errors.append((frame, msg))
                 return
             req_start = perf_counter()
             try:
@@ -930,9 +947,6 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                             (frame, "Gemini Vision API quota/rate limit reached (429).")
                         )
                     return
-                if attempt == 0 and monotonic() + 1.5 < deadline:
-                    sleep(1.0)
-                    continue
         if last_exc is not None and not _fallback_legacy():
             errors.append(
                 (frame, f"Gemini Vision request failed: {type(last_exc).__name__}.")
