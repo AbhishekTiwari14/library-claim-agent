@@ -377,6 +377,16 @@ class Storage:
             ).fetchone()
         return json.loads(row["result"]) if row else None
 
+    def cached_vision_legacy(self, frame_sha256: str, model: str) -> dict | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT result FROM vision_cache "
+                "WHERE frame_sha256 = ? AND model = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (frame_sha256, model),
+            ).fetchone()
+        return json.loads(row["result"]) if row else None
+
     def save_vision_cache(
         self,
         cache_key: str,
@@ -550,7 +560,7 @@ class Storage:
                     items=[
                         item
                         for item in self.items(db, sweep_id)
-                        if item.category_source == "YOLOv10n COCO"
+                        if item.category_source in ("YOLOv10n COCO", "Gemini Vision")
                     ],
                     review_queue=reviews,
                     processing_ms=0,

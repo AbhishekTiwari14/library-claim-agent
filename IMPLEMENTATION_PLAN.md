@@ -65,7 +65,7 @@ The earlier Android handset check passed for the greeting, an interruption, a sp
 - [x] Detect books, including horizontal stacks (Gemini Vision primary in `claim_agent/vision.py`; YOLOv10n retained for live boxes and explicit fallback).
 - [x] Verify first-frame detection and export of a supported non-book category on a desk fixture.
 - [x] Verify non-book tracking across staged overlapping frames, late arrivals, separate items of one category, and review for unaligned views.
-- [ ] Evaluate non-book detection and counting across the room sweep.
+- [ ] Evaluate non-book detection and counting across the room sweep (on cached+live 3-frame `0c12e6c4` `v2` run before free-tier `429` on frame 4, Gemini Vision recovered `12` lines covering `2` chairs, `2` backpacks, `bottle`, `beverage can`, `mouse pad`, `computer mouse`, `glasses`, `headphones`, `power strip` with `1` unaligned duplicate vs `1/8` baseline YOLO COCO; whole-room quota-complete sweep remains open).
 - [x] Reconcile conservatively across translated overlapping frames and queue ambiguous links for review (verified with explicit fixtures and a portable export).
 - [x] Recover evidence-linked books across a tested viewpoint and scale change (Android replay counted two of five, with eight observations in review).
 - [x] Run reconciliation on End sweep before opening the browser packet and ZIP links.
@@ -77,7 +77,7 @@ The earlier Android handset check passed for the greeting, an interruption, a sp
 ### M5 — Spine OCR and identification (about 2 hours)
 - [x] Crop reconciled spine regions and retain frame references and both crop bounds.
 - [x] Run local OCR in End sweep and preserve raw text in the export.
-- [x] Populate supported titles and explicitly labelled author/publisher text (Gemini Vision primary with verbatim grounding + Tesseract fallback; tested with fixtures and `cb676c51` replay recovering 13/13 physical books and 11/13 legible titles across 28 exported lines).
+- [x] Populate supported titles and explicitly labelled author/publisher text (Gemini Vision primary with verbatim grounding + Tesseract fallback; tested with fixtures and `cb676c51` replay recovering `13/13` physical books and `11/13` legible titles across `13` exported lines with `0` duplicates, `0` FPs, `0` misses, and `8` distant specks/slivers/wide-glimpse held in review).
 - [ ] Resolve metadata/edition only with supporting evidence.
 - [x] Mark unreadable or ambiguous books unidentified and keep export available after an OCR or Vision failure (8 mocked tests in `tests/test_vision.py` and 3 in `tests/test_ocr.py`).
 - [ ] Evaluate against the hand-read ground truth.
@@ -105,7 +105,7 @@ Bench comparison covers the two previously reconciled Android books. Full-room O
 ### M7 — Pricing and non-book valuation (about 1.5 hours)
 - [x] Implement independent India/INR new and used offer lookups for English print books.
 - [x] Verify one sourced primary-market replacement equivalent from the Android sweep and preserve seller, URL, retrieval date, currency, condition and match basis.
-- [ ] Establish primary-market coverage for the evaluation inventory and verify used-market prices where available.
+- [ ] Establish primary-market coverage for the evaluation inventory and verify used-market prices where available (`price_sweep` now runs bounded concurrent lookups in `15.83 s` on `cb676c51` across all `11` identified books, recovering `INR 1254.00` new + `INR 116.00` used without client timeout).
 - [ ] Label converted values; do not silently substitute them for local listings.
 - [ ] Retrieve local prices for same 10 books in second country.
   - [Pricing-stage evaluation](benchmarks/pricing-stage/README.md) attempted the same ten hand-read copy IDs in both markets. US coverage was eight new and eight used. IDs 4 and 6 had no verified US-local offer.

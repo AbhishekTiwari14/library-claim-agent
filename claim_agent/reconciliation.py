@@ -1,6 +1,8 @@
 """Conservative association for overlapping views of a shelf."""
 
+import math
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from uuid import UUID, uuid5
@@ -213,6 +215,29 @@ def _box_center(box: Box) -> tuple[float, float]:
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
 
+def _box_area(box: Box) -> int:
+    return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+
+
+def _tokens_roughly_equal(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)):
+        return abs(len(a) - len(b)) <= 2
+    return False
+
+
+def _token_overlap_ratio(tokens_a: list[str], tokens_b: list[str]) -> tuple[int, float]:
+    if not tokens_a or not tokens_b:
+        return 0, 0.0
+    hits = 0
+    for ta in tokens_a:
+        if any(_tokens_roughly_equal(ta, tb) for tb in tokens_b):
+            hits += 1
+    denom = min(len(tokens_a), len(tokens_b))
+    return hits, (hits / denom if denom else 0.0)
+
+
 def _titles_compatible(existing_title: str | None, candidate_title: str | None) -> bool:
     if not existing_title or not candidate_title:
         return True
@@ -221,12 +246,11 @@ def _titles_compatible(existing_title: str | None, candidate_title: str | None) 
         return True
     if k1 == k2:
         return True
-    t1, t2 = set(k1.split()), set(k2.split())
-    if t1 <= t2 or t2 <= t1:
+    t1, t2 = k1.split(), k2.split()
+    if set(t1) <= set(t2) or set(t2) <= set(t1):
         return True
-    overlap = len(t1 & t2)
-    union = len(t1 | t2)
-    return (overlap / union >= 0.65) if union else True
+    _, ratio = _token_overlap_ratio(t1, t2)
+    return ratio >= 0.65
 
 
 def _titles_same_work(
@@ -241,14 +265,105 @@ def _titles_same_work(
     if not k1 or not k2:
         return False
     if k1 != k2:
-        t1, t2 = set(k1.split()), set(k2.split())
-        if not (t1 <= t2 or t2 <= t1):
+        t1, t2 = k1.split(), k2.split()
+        _, ratio = _token_overlap_ratio(t1, t2)
+        if not (set(t1) <= set(t2) or set(t2) <= set(t1) or ratio >= 0.75):
             return False
     if author_a and author_b:
         a1, a2 = set(title_key(author_a).split()), set(title_key(author_b).split())
         if a1 and a2 and not (a1 & a2):
             return False
     return True
+
+
+_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "into",
+    "vol",
+    "volume",
+    "edition",
+    "part",
+    "book",
+    "paper",
+    "based",
+    "all",
+    "are",
+    "per",
+    "only",
+    "you",
+    "need",
+}
+
+
+def _content_tokens(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return [
+        tok
+        for tok in title_key(text).split()
+        if len(tok) >= 3 and tok not in _STOPWORDS
+    ]
+
+
+def _track_anchor_matches_prop(book: Book, prop: ValidatedBookProposal) -> bool:
+    """Strict work match across unaligned views (requires title or rich verbatim match)."""
+    if book.title and prop.title:
+        return _titles_same_work(book.title, book.author, prop.title, prop.author)
+    if book.author and prop.author:
+        a1, a2 = (
+            set(title_key(book.author).split()),
+            set(title_key(prop.author).split()),
+        )
+        if a1 and a2 and not (a1 & a2):
+            return False
+    raw_a = " ".join(
+        p
+        for p in (
+            book.title,
+            book.spine_reading.raw_text if book.spine_reading else None,
+        )
+        if p
+    )
+    raw_b = " ".join(p for p in (prop.title, prop.verbatim_text) if p)
+    toks_a = _content_tokens(raw_a)
+    toks_b = _content_tokens(raw_b)
+    hits, ratio = _token_overlap_ratio(toks_a, toks_b)
+    if hits >= 2 and (ratio >= 0.50 or bool(book.author and prop.author)):
+        return True
+    bigrams_a = {f"{toks_a[i]} {toks_a[i + 1]}" for i in range(len(toks_a) - 1)}
+    bigrams_b = {f"{toks_b[i]} {toks_b[i + 1]}" for i in range(len(toks_b) - 1)}
+    return hits >= 2 and bool(bigrams_a & bigrams_b)
+
+
+def _verbatim_supports_secondary_match(book: Book, prop: ValidatedBookProposal) -> bool:
+    if book.title and prop.title:
+        return _titles_compatible(book.title, prop.title)
+    raw_a = " ".join(
+        p
+        for p in (
+            book.title,
+            book.spine_reading.raw_text if book.spine_reading else None,
+        )
+        if p
+    )
+    raw_b = " ".join(p for p in (prop.title, prop.verbatim_text) if p)
+    toks_a = _content_tokens(raw_a)
+    toks_b = _content_tokens(raw_b)
+    if toks_a and toks_b:
+        _, ratio = _token_overlap_ratio(toks_a, toks_b)
+        if ratio >= 0.50:
+            return True
+    # Cropped edge fragments (e.g. "BOOK-2" vs "MPS-001 BOOK-2") retain distinctive codes.
+    raw_compact_a = title_key(raw_a)
+    raw_compact_b = title_key(raw_b)
+    return bool(raw_compact_a and raw_compact_b) and (
+        (len(raw_compact_b) >= 4 and raw_compact_b in raw_compact_a)
+        or (len(raw_compact_a) >= 4 and raw_compact_a in raw_compact_b)
+    )
 
 
 def _proposal_richness(
@@ -311,11 +426,16 @@ def _merge_proposal(book: Book, prop: ValidatedBookProposal) -> list[Review]:
         prop.isbn,
         prop.verbatim_text,
     )
+    existing_area = _box_area(book.spine_reading.bbox_xyxy) if book.spine_reading else 0
+    prop_area = _box_area(prop.box.bbox_xyxy)
     if (book.title is None and prop.title is not None) or (
         book.title is not None
         and prop.title is not None
-        and len(prop.title) > len(book.title)
         and _titles_compatible(book.title, prop.title)
+        and (
+            len(prop.title) > len(book.title)
+            or prop_area > 1.35 * max(1, existing_area)
+        )
     ):
         book.title = prop.title
 
@@ -328,7 +448,11 @@ def _merge_proposal(book: Book, prop: ValidatedBookProposal) -> list[Review]:
     if prop.isbn and not book.isbn:
         book.isbn = prop.isbn
 
-    if new_score > existing_score:
+    if new_score > existing_score or (
+        prop.title is not None
+        and _titles_compatible(book.title, prop.title)
+        and prop_area > 1.35 * max(1, existing_area)
+    ):
         book.spine_reading = SpineReading(
             **prop.box.model_dump(),
             read_bbox_xyxy=prop.box.bbox_xyxy,
@@ -412,7 +536,7 @@ def _chain_project(
 ) -> list[Box] | None:
     src_i = frame_index.get(src_frame.id)
     dst_i = frame_index.get(dst_frame.id)
-    if src_i is None or dst_i is None or src_i >= dst_i or dst_i - src_i > 6:
+    if src_i is None or dst_i is None or src_i >= dst_i or dst_i - src_i > 10:
         return None
     composed = np.eye(3, dtype=np.float64)
     for idx in range(src_i, dst_i):
@@ -492,9 +616,17 @@ def _order_consistent(pairs: list[tuple[Box, Box]]) -> bool:
             cx2_d, cy2_d = _box_center(pairs[j][1])
             dx_s, dy_s = cx2_s - cx1_s, cy2_s - cy1_s
             dx_d, dy_d = cx2_d - cx1_d, cy2_d - cy1_d
-            if abs(dx_s) >= 20 and abs(dx_d) >= 20 and (dx_s * dx_d) < 0:
+            if (
+                abs(dx_s) >= max(40.0, 0.25 * abs(dy_s))
+                and abs(dx_d) >= max(40.0, 0.25 * abs(dy_d))
+                and (dx_s * dx_d) < 0
+            ):
                 return False
-            if abs(dy_s) >= 20 and abs(dy_d) >= 20 and (dy_s * dy_d) < 0:
+            if (
+                abs(dy_s) >= max(40.0, 0.25 * abs(dx_s))
+                and abs(dy_d) >= max(40.0, 0.25 * abs(dx_d))
+                and (dy_s * dy_d) < 0
+            ):
                 return False
     return True
 
@@ -503,6 +635,61 @@ def _order_consistent(pairs: list[tuple[Box, Box]]) -> bool:
 class _VisionTrack:
     book: Book
     boxes_by_view: dict[int, Box] = field(default_factory=dict)
+    source_frame: Frame | None = None
+    uncorroborated_hold_reason: str | None = None
+
+
+def _unresolved_hold_reason(
+    prop: ValidatedBookProposal, frame_proposals: Sequence[ValidatedBookProposal]
+) -> str | None:
+    """Identify distant tiny specks or border-clipped zero-text slivers to hold in review."""
+    if prop.title is not None or prop.verbatim_text is not None:
+        return None
+    w = max(1, prop.frame.width_px)
+    h = max(1, prop.frame.height_px)
+    x1, y1, x2, y2 = prop.box.bbox_xyxy
+    bw, bh = x2 - x1, y2 - y1
+    area_frac = (bw * bh) / (w * h)
+    touches_edge = x1 <= 5 or y1 <= 5 or x2 >= w - 5 or y2 >= h - 5
+    if touches_edge and (min(bw, bh) < 0.11 * min(w, h) or area_frac < 0.04):
+        return (
+            "Frame-edge clipped book observation without readable text held for review."
+        )
+    no_text_ratio = sum(1 for p in frame_proposals if p.verbatim_text is None) / max(
+        1, len(frame_proposals)
+    )
+    if (
+        area_frac < 0.025
+        and max(bw, bh) < 0.22 * max(w, h)
+        and (no_text_ratio >= 0.40 or area_frac < 0.015)
+    ):
+        return "Distant small book observation without readable text could not be verified across views and is held for review."
+    return None
+
+
+def _anchor_order_matches(
+    src_box: Box,
+    dst_box: Box,
+    anchor_pairs: list[tuple[Box, Box]],
+) -> bool:
+    """Verify (src_box, dst_box) preserves relative ordering along the shelf's dominant axis."""
+    src_xs = [_box_center(s)[0] for s, _ in anchor_pairs]
+    src_ys = [_box_center(s)[1] for s, _ in anchor_pairs]
+    check_x = (max(src_xs) - min(src_xs)) >= (max(src_ys) - min(src_ys))
+    cx_s, cy_s = _box_center(src_box)
+    cx_d, cy_d = _box_center(dst_box)
+    for anc_s, anc_d in anchor_pairs:
+        acx_s, acy_s = _box_center(anc_s)
+        acx_d, acy_d = _box_center(anc_d)
+        if check_x:
+            dx_s, dx_d = cx_s - acx_s, cx_d - acx_d
+            if abs(dx_s) >= 25 and abs(dx_d) >= 25 and (dx_s * dx_d) < 0:
+                return False
+        else:
+            dy_s, dy_d = cy_s - acy_s, cy_d - acy_d
+            if abs(dy_s) >= 25 and abs(dy_d) >= 25 and (dy_s * dy_d) < 0:
+                return False
+    return True
 
 
 def _vision_book_review(book: Book, result: VisionSweepResult) -> Review | None:
@@ -601,6 +788,33 @@ def _resolve_exclusions(
     return excluded_ids, reviews
 
 
+def _clip_box_to_frame(box: Box, frame: Frame) -> Box | None:
+    cx1 = max(0, min(frame.width_px, box[0]))
+    cy1 = max(0, min(frame.height_px, box[1]))
+    cx2 = max(0, min(frame.width_px, box[2]))
+    cy2 = max(0, min(frame.height_px, box[3]))
+    return (cx1, cy1, cx2, cy2) if (cx2 > cx1 and cy2 > cy1) else None
+
+
+def _projection_clashes(
+    pairs: list[tuple[int, Box]],
+    tracks: list[_VisionTrack],
+    proposals: Sequence[ValidatedBookProposal],
+) -> bool:
+    for t_idx, clipped_box in pairs:
+        t_title = tracks[t_idx].book.title
+        if not t_title:
+            continue
+        for prop in proposals:
+            if (
+                prop.title
+                and not _titles_compatible(t_title, prop.title)
+                and iou(clipped_box, prop.box.bbox_xyxy) >= 0.45
+            ):
+                return True
+    return False
+
+
 def _reconcile_vision_sweep(
     store: Storage, sweep_id: UUID, vision_result: VisionSweepResult
 ) -> Reconciliation:
@@ -650,8 +864,16 @@ def _reconcile_vision_sweep(
             proj = project_tracks(views[prev_idx], view, src_boxes)
             if proj is not None:
                 proj_boxes, aligned = proj
-                for (t_idx, src_box), p_box in zip(needed, proj_boxes, strict=True):
-                    projected[t_idx] = (p_box, aligned, src_box)
+                clipped_pairs = [
+                    (t_idx, src_box, cb)
+                    for (t_idx, src_box), p_box in zip(needed, proj_boxes, strict=True)
+                    if (cb := _clip_box_to_frame(p_box, frame)) is not None
+                ]
+                if not _projection_clashes(
+                    [(t, cb) for t, _, cb in clipped_pairs], tracks, proposals
+                ):
+                    for t_idx, src_box, cb in clipped_pairs:
+                        projected[t_idx] = (cb, aligned, src_box)
                 continue
             chained = _chain_project(
                 ordered_frames,
@@ -663,8 +885,16 @@ def _reconcile_vision_sweep(
                 feat_cache,
             )
             if chained is not None:
-                for (t_idx, src_box), p_box in zip(needed, chained, strict=True):
-                    projected[t_idx] = (p_box, None, src_box)
+                clipped_pairs = [
+                    (t_idx, src_box, cb)
+                    for (t_idx, src_box), p_box in zip(needed, chained, strict=True)
+                    if (cb := _clip_box_to_frame(p_box, frame)) is not None
+                ]
+                if not _projection_clashes(
+                    [(t, cb) for t, _, cb in clipped_pairs], tracks, proposals
+                ):
+                    for t_idx, src_box, cb in clipped_pairs:
+                        projected[t_idx] = (cb, None, src_box)
 
         candidate_sets: list[list[tuple[int, float]]] = []
         for prop in proposals:
@@ -675,7 +905,12 @@ def _reconcile_vision_sweep(
                     continue
                 overlap = iou(p_box, proj_box)
                 if overlap >= 0.30 and (
-                    aligned is None or aligned.supports_link(src_box, p_box)
+                    aligned is None
+                    or aligned.supports_link(src_box, p_box)
+                    or (
+                        overlap >= 0.45
+                        and _verbatim_supports_secondary_match(tracks[t_idx].book, prop)
+                    )
                 ):
                     matches.append((t_idx, overlap))
             candidate_sets.append(matches)
@@ -688,48 +923,62 @@ def _reconcile_vision_sweep(
         ):
             if len(matches) == 1:
                 t_idx, overlap = matches[0]
-                both_identified = bool(tracks[t_idx].book.title and prop.title)
-                min_iou = 0.38 if both_identified else 0.50
+                strong_match = bool(
+                    tracks[t_idx].book.title and prop.title
+                ) or _verbatim_supports_secondary_match(tracks[t_idx].book, prop)
+                min_iou = 0.38 if strong_match else 0.50
                 if overlap >= min_iou and claims[t_idx] == 1:
                     matched_obs[obs_idx] = t_idx
                     matched_tracks.add(t_idx)
 
         # Pass 2: multi-book structural correspondence across unaligned zoom jumps.
         for prev_idx in range(v_idx - 1, -1, -1):
+            existing_anchors = [
+                (o_idx, t_idx)
+                for o_idx, t_idx in matched_obs.items()
+                if prev_idx in tracks[t_idx].boxes_by_view
+            ]
             unmatched_obs = [
                 idx
                 for idx, prop in enumerate(proposals)
-                if idx not in matched_obs and prop.title is not None
+                if idx not in matched_obs
+                and (prop.title is not None or prop.verbatim_text is not None)
             ]
             unmatched_prev_tracks = [
                 t_idx
                 for t_idx in range(len(tracks))
                 if t_idx not in matched_tracks
                 and prev_idx in tracks[t_idx].boxes_by_view
-                and tracks[t_idx].book.title is not None
+                and (
+                    tracks[t_idx].book.title is not None
+                    or (
+                        (sr := tracks[t_idx].book.spine_reading) is not None
+                        and sr.raw_text is not None
+                    )
+                )
             ]
-            if len(unmatched_obs) < 2 or len(unmatched_prev_tracks) < 2:
+            if (
+                len(existing_anchors)
+                + min(len(unmatched_obs), len(unmatched_prev_tracks))
+                < 2
+            ):
                 continue
 
-            anchor_pairs: list[tuple[int, int]] = []
+            new_anchor_pairs: list[tuple[int, int]] = []
             obs_to_prev: dict[int, list[int]] = {}
             for o_idx in unmatched_obs:
                 prop = proposals[o_idx]
                 obs_to_prev[o_idx] = [
                     t_idx
                     for t_idx in unmatched_prev_tracks
-                    if _titles_same_work(
-                        tracks[t_idx].book.title,
-                        tracks[t_idx].book.author,
-                        prop.title,
-                        prop.author,
-                    )
+                    if _track_anchor_matches_prop(tracks[t_idx].book, prop)
                 ]
             track_claims = Counter(t for ts in obs_to_prev.values() for t in ts)
             for o_idx, t_list in obs_to_prev.items():
                 if len(t_list) == 1 and track_claims[t_list[0]] == 1:
-                    anchor_pairs.append((o_idx, t_list[0]))
+                    new_anchor_pairs.append((o_idx, t_list[0]))
 
+            anchor_pairs = existing_anchors + new_anchor_pairs
             if len(anchor_pairs) < 2:
                 continue
             box_pairs = [
@@ -742,7 +991,7 @@ def _reconcile_vision_sweep(
             if not _order_consistent(box_pairs):
                 continue
 
-            for o_idx, t_idx in anchor_pairs:
+            for o_idx, t_idx in new_anchor_pairs:
                 matched_obs[o_idx] = t_idx
                 matched_tracks.add(t_idx)
 
@@ -755,39 +1004,120 @@ def _reconcile_vision_sweep(
                 and prev_idx in tracks[t_idx].boxes_by_view
             ]
             if rem_obs and rem_tracks:
-                affine_candidates: list[list[tuple[int, float]]] = []
+                scored_pairs: list[tuple[bool, float, int, int]] = []
                 for o_idx in rem_obs:
                     prop = proposals[o_idx]
-                    cands = []
                     for t_idx in rem_tracks:
                         if not _titles_compatible(tracks[t_idx].book.title, prop.title):
                             continue
-                        proj_box = _apply_affine_box(
-                            tracks[t_idx].boxes_by_view[prev_idx], affine
-                        )
+                        src_box = tracks[t_idx].boxes_by_view[prev_idx]
+                        proj_box = _apply_affine_box(src_box, affine)
                         ov = iou(prop.box.bbox_xyxy, proj_box)
-                        if ov >= 0.35:
-                            cands.append((t_idx, ov))
-                    affine_candidates.append(cands)
-                aff_claims = Counter(t for cs in affine_candidates for t, _ in cs)
-                for o_idx, cs in zip(rem_obs, affine_candidates, strict=True):
-                    if len(cs) == 1 and aff_claims[cs[0][0]] == 1:
-                        t_idx = cs[0][0]
-                        matched_obs[o_idx] = t_idx
-                        matched_tracks.add(t_idx)
+                        text_ok = _verbatim_supports_secondary_match(
+                            tracks[t_idx].book, prop
+                        )
+                        order_ok = _anchor_order_matches(
+                            src_box, prop.box.bbox_xyxy, box_pairs
+                        )
+                        if ov >= 0.35 or (ov >= 0.25 and order_ok):
+                            scored_pairs.append(
+                                (text_ok, ov + (0.5 if text_ok else 0.0), o_idx, t_idx)
+                            )
+                        elif text_ok and order_ok:
+                            cx_p, cy_p = _box_center(proj_box)
+                            cx_o, cy_o = _box_center(prop.box.bbox_xyxy)
+                            dist = math.hypot(cx_p - cx_o, cy_p - cy_o)
+                            diag = max(
+                                80.0,
+                                math.hypot(prop.frame.width_px, prop.frame.height_px)
+                                * 0.45,
+                            )
+                            if ov >= 0.10 or dist <= diag:
+                                scored_pairs.append(
+                                    (True, 0.5 + max(ov, 0.2), o_idx, t_idx)
+                                )
+                # Resolve verbatim-supported matches cleanly first so overlapping neighbors cannot block them.
+                for require_text in (True, False):
+                    tier = [
+                        (score, o_idx, t_idx)
+                        for text_ok, score, o_idx, t_idx in scored_pairs
+                        if text_ok is require_text
+                        and o_idx not in matched_obs
+                        and t_idx not in matched_tracks
+                    ]
+                    if not tier:
+                        continue
+                    obs_claims = Counter(o_idx for _, o_idx, _ in tier)
+                    trk_claims = Counter(t_idx for _, _, t_idx in tier)
+                    for _, o_idx, t_idx in sorted(tier, reverse=True):
+                        if o_idx in matched_obs or t_idx in matched_tracks:
+                            continue
+                        if require_text or (
+                            obs_claims[o_idx] == 1 and trk_claims[t_idx] == 1
+                        ):
+                            matched_obs[o_idx] = t_idx
+                            matched_tracks.add(t_idx)
 
-        # Apply matched links and record new physical books.
+            # Hold low-detail wide glimpses whose affine projection falls inside close-up identified books.
+            for t_idx in list(range(len(tracks))):
+                if (
+                    t_idx in matched_tracks
+                    or prev_idx not in tracks[t_idx].boxes_by_view
+                    or tracks[t_idx].book.status != "unidentified"
+                    or len(tracks[t_idx].book.observations) > 1
+                ):
+                    continue
+                sr = tracks[t_idx].book.spine_reading
+                raw_t = sr.raw_text if sr is not None else None
+                if raw_t and len(raw_t) > 12:
+                    continue
+                proj_t = _apply_affine_box(
+                    tracks[t_idx].boxes_by_view[prev_idx], affine
+                )
+                proj_area = max(1, _box_area(proj_t))
+                covered = 0
+                for o_idx, prop in enumerate(proposals):
+                    if o_idx in matched_obs and prop.status != "unidentified":
+                        ix1 = max(proj_t[0], prop.box.bbox_xyxy[0])
+                        iy1 = max(proj_t[1], prop.box.bbox_xyxy[1])
+                        ix2 = min(proj_t[2], prop.box.bbox_xyxy[2])
+                        iy2 = min(proj_t[3], prop.box.bbox_xyxy[3])
+                        if ix2 > ix1 and iy2 > iy1:
+                            covered += (ix2 - ix1) * (iy2 - iy1)
+                if covered / proj_area >= 0.40:
+                    tracks[
+                        t_idx
+                    ].uncorroborated_hold_reason = "Wide-view unidentified observation overlapped close-up inventoried books and was held for review."
+
+        # Apply matched links and record new physical books or held unresolved glimpses.
         for obs_idx, prop in enumerate(proposals):
             if obs_idx in matched_obs:
                 track = tracks[matched_obs[obs_idx]]
                 reviews.extend(_merge_proposal(track.book, prop))
                 track.boxes_by_view[v_idx] = prop.box.bbox_xyxy
+                track.uncorroborated_hold_reason = None
             else:
+                hold_reason = _unresolved_hold_reason(prop, proposals)
+                if hold_reason is not None:
+                    reviews.append(
+                        Review(
+                            ref_id=uuid5(
+                                frame.id, f"vision-held:{prop.observation_index}"
+                            ),
+                            reason=hold_reason,
+                            evidence=prop.box,
+                        )
+                    )
+                    continue
                 book = _book_from_proposal(
                     uuid5(frame.id, f"book:{prop.observation_index}"), prop
                 )
                 tracks.append(
-                    _VisionTrack(book=book, boxes_by_view={v_idx: prop.box.bbox_xyxy})
+                    _VisionTrack(
+                        book=book,
+                        boxes_by_view={v_idx: prop.box.bbox_xyxy},
+                        source_frame=frame,
+                    )
                 )
 
         for t_idx, (proj_box, _, _) in projected.items():
@@ -802,7 +1132,22 @@ def _reconcile_vision_sweep(
         {},
     )
     reviews.extend(exclusion_reviews)
-    books = [track.book for track in tracks if track.book.id not in excluded_ids]
+    books: list[Book] = []
+    for track in tracks:
+        if track.book.id in excluded_ids:
+            continue
+        if track.uncorroborated_hold_reason:
+            reviews.append(
+                Review(
+                    ref_id=track.book.id,
+                    reason=track.uncorroborated_hold_reason,
+                    evidence=track.book.observations[0]
+                    if track.book.observations
+                    else None,
+                )
+            )
+            continue
+        books.append(track.book)
     for book in books:
         book_review = _vision_book_review(book, vision_result)
         if book_review is not None:

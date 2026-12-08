@@ -634,3 +634,310 @@ class VisionPipelineIntegrationTest(unittest.TestCase):
             ) as archive:
                 exported = json.loads(archive.read("claim_packet.json"))
             self.assertEqual(exported["totals"], packet["totals"])
+
+    def test_distant_specks_and_edge_slivers_held_while_zoom_secondary_merges(self):
+        img1 = solid_book_image(1000, 1000, "Wide")
+        img2 = solid_book_image(1000, 1000, "Zoom")
+        responses = {
+            img1: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [100, 200, 500, 350],
+                            "title": "Book One",
+                            "author": "Author A",
+                            "verbatim_text": "Book One Author A",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [100, 400, 500, 550],
+                            "title": "Book Two",
+                            "author": "Author B",
+                            "verbatim_text": "Book Two Author B",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [100, 600, 500, 750],
+                            "title": None,
+                            "verbatim_text": "MPS-001 BOOK-2",
+                            "status": "unidentified",
+                            "uncertainty_reason": "Course guide",
+                        },
+                        {
+                            # Border sliver with no text -> MUST be held in review
+                            "box_2d": [200, 960, 700, 1000],
+                            "title": None,
+                            "verbatim_text": None,
+                            "status": "unidentified",
+                        },
+                        {
+                            # Distant tiny speck with no text -> MUST be held in review
+                            "box_2d": [850, 100, 930, 160],
+                            "title": None,
+                            "verbatim_text": None,
+                            "status": "unidentified",
+                        },
+                    ],
+                    "items": [],
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [
+                        {
+                            "box_2d": [50, 100, 900, 320],
+                            "title": "Book One",
+                            "author": "Author A",
+                            "verbatim_text": "Book One Author A",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [50, 360, 900, 580],
+                            "title": "Book Two",
+                            "author": "Author B",
+                            "verbatim_text": "Book Two Author B",
+                            "status": "identified",
+                        },
+                        {
+                            "box_2d": [40, 620, 920, 860],
+                            "title": None,
+                            "verbatim_text": "BOOK-2",
+                            "status": "unidentified",
+                            "uncertainty_reason": "Cropped code",
+                        },
+                    ],
+                    "items": [],
+                }
+            ),
+        }
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (responses[data], {}),
+            ),
+            patch("claim_agent.reconciliation.project_tracks", return_value=None),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [])
+            self._upload(client, base, 1, img2, [])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            rec = client.post(base + "/reconcile").raise_for_status().json()
+            self.assertEqual(len(rec["books"]), 3)
+            self.assertTrue(any("clipped" in r["reason"] for r in rec["review_queue"]))
+            self.assertTrue(
+                any("Distant small" in r["reason"] for r in rec["review_queue"])
+            )
+            unid = next(b for b in rec["books"] if b["status"] == "unidentified")
+            self.assertEqual(len(unid["observations"]), 2)
+
+    def test_gemini_non_book_items_recognized_tracked_and_appraised(self):
+        img1, img2 = synthetic_scene((LEFT, RIGHT), (0, 18))
+        b_item_chair = [100, 100, 750, 350]
+        b_item_art = [120, 600, 500, 880]
+        b_item_chair_pan = [100, 10, 750, 260]
+        b_item_laptop = [450, 420, 820, 720]
+        responses = {
+            img1: json.dumps(
+                {
+                    "books": [],
+                    "items": [
+                        {
+                            "box_2d": b_item_chair,
+                            "category": "office chair",
+                            "description": "Black mesh task chair",
+                            "material": "mesh and plastic",
+                            "brand_model": None,
+                            "verbatim_text": "7B-120",
+                            "condition_note": "Minor armrest scuff",
+                            "uncertainty_reason": None,
+                            "needs_appraisal": False,
+                        },
+                        {
+                            "box_2d": b_item_art,
+                            "category": "painting",
+                            "description": "Framed landscape oil painting",
+                            "material": "canvas and wood",
+                            "brand_model": None,
+                            "verbatim_text": None,
+                            "condition_note": None,
+                            "uncertainty_reason": "Artist signature illegible.",
+                            "needs_appraisal": True,
+                        },
+                    ],
+                }
+            ),
+            img2: json.dumps(
+                {
+                    "books": [],
+                    "items": [
+                        {
+                            "box_2d": b_item_chair_pan,
+                            "category": "chair",
+                            "description": "Black mesh task chair",
+                            "brand_model": None,
+                            "verbatim_text": "7B-120",
+                            "needs_appraisal": False,
+                        },
+                        {
+                            "box_2d": b_item_laptop,
+                            "category": "laptop",
+                            "description": "Silver laptop",
+                            "brand_model": "HP",
+                            "verbatim_text": "HP",
+                            "needs_appraisal": False,
+                        },
+                    ],
+                }
+            ),
+        }
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, GOOGLE_API_KEY="test-key", GEMINI_VISION_RPM="60"),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                side_effect=lambda data, **_: (responses[data], {}),
+            ),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img1, [])
+            self._upload(client, base, 1, img2, [])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            client.post(base + "/reconcile").raise_for_status()
+            detected = client.post(base + "/detect-items").raise_for_status().json()
+            priced = client.post(base + "/price-items").raise_for_status().json()
+            categories = [it["category"] for it in priced["items"]]
+            self.assertEqual(categories, ["chair", "artwork", "laptop"])
+            chair, art, laptop = priced["items"]
+            self.assertEqual(chair["category_source"], "Gemini Vision")
+            self.assertEqual(len(chair["observations"]), 2)
+            self.assertEqual(chair["condition_note"], "Minor armrest scuff")
+            self.assertEqual(art["status"], "needs_appraisal")
+            self.assertEqual(laptop["brand_model"], "HP")
+            self.assertEqual(laptop["dimensions_cm"], {"w": None, "h": None, "d": None})
+            self.assertEqual(len(detected["items"]), 3)
+
+    def test_concurrent_pricing_handles_many_books_and_reuses_offer_cache(self):
+        import time
+
+        img = solid_book_image(960, 540, "Concurrent")
+        titles = [f"Test Book {i}" for i in range(6)]
+        books_payload = [
+            {
+                "box_2d": [100, 60 + i * 140, 850, 170 + i * 140],
+                "title": t,
+                "author": "Test Author",
+                "verbatim_text": f"{t} Test Author",
+                "status": "identified",
+            }
+            for i, t in enumerate(titles)
+        ]
+        # Add a second distinct copy of Test Book 0 to exercise in-sweep offer cache
+        books_payload.append(
+            {
+                "box_2d": [100, 910, 850, 980],
+                "title": titles[0],
+                "author": "Test Author",
+                "verbatim_text": f"{titles[0]} Test Author",
+                "status": "identified",
+            }
+        )
+        payload = json.dumps({"books": books_payload, "items": []})
+        lookup_calls = 0
+
+        def slow_new_offers(query, title_matches, deadline):
+            nonlocal lookup_calls
+            lookup_calls += 1
+            time.sleep(0.25)
+            matched = next(t for t in titles if t.casefold() == query)
+            return [
+                Offer(
+                    title=matched,
+                    binding="Paperback",
+                    language="English",
+                    isbn="9780062315007",
+                    publisher=None,
+                    amount=Decimal(250),
+                    condition="new",
+                    seller="Bookscape",
+                    url="https://bookscape.com/product/test",
+                    retrieved_at=PRICE_TIME,
+                )
+            ]
+
+        def slow_used_offers(query, isbn, title_matches, deadline):
+            time.sleep(0.25)
+            matched = next(
+                t
+                for t in titles
+                if t.casefold().replace(" ", "") in query.replace(" ", "")
+            )
+            return [
+                Offer(
+                    title=matched,
+                    binding="Paperback",
+                    language="English",
+                    isbn="9780062315007",
+                    publisher=None,
+                    amount=Decimal(110),
+                    condition="used",
+                    seller="Bookchor",
+                    url="https://www.bookchor.com/book/9780062315007/test",
+                    retrieved_at=PRICE_TIME,
+                )
+            ]
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                GOOGLE_API_KEY="test-key",
+                GEMINI_VISION_RPM="60",
+                PRICING_CONCURRENCY="3",
+                PRICING_DEADLINE_S="30",
+                PRICING_PER_ITEM_TIMEOUT_S="10",
+            ),
+            patch(
+                "claim_agent.vision.generate_frame_vision_json",
+                return_value=(payload, {}),
+            ),
+            patch("claim_agent.pricing.new_offers", side_effect=slow_new_offers),
+            patch("claim_agent.pricing.used_offers", side_effect=slow_used_offers),
+            TestClient(create_app(Path(tmp))) as client,
+        ):
+            sweep = client.post("/api/sweeps", json=SWEEP).raise_for_status().json()
+            base = "/api/sweeps/" + sweep["id"]
+            self._upload(client, base, 0, img, [])
+            client.post(
+                base + "/complete",
+                json={
+                    "ended_at": (EPOCH + timedelta(seconds=5)).isoformat(),
+                    "duration_s": 5.0,
+                },
+            ).raise_for_status()
+            client.post(base + "/reconcile").raise_for_status()
+            client.post(base + "/identify").raise_for_status()
+            val = client.post(base + "/price").raise_for_status().json()
+            self.assertEqual(len(val["books"]), 7)
+            self.assertTrue(
+                all(b["replacement_cost"]["amount"] == 250.0 for b in val["books"])
+            )
+            self.assertLessEqual(lookup_calls, 7)
+            self.assertLess(val["processing_ms"], 3000.0)

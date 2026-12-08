@@ -286,7 +286,16 @@ class Item(BaseModel):
     replacement_cost: PriceRange = Field(default_factory=PriceRange)
     confidence: float | None = None
     bbox_xyxy: tuple[int, int, int, int] | None = None
-    category_source: Literal["YOLOv10n COCO", "user"] | None = None
+    category_source: Literal["YOLOv10n COCO", "Gemini Vision", "user"] | None = None
+    condition_note: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    verbatim_text: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    uncertainty_reason: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     print_confirmed: bool | None = None
     valuation_evidence: ItemValuationEvidence | None = None
     valuation_review: str | None = None

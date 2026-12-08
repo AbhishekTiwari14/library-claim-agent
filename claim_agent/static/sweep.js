@@ -313,14 +313,14 @@ byId("end").onclick = async () => {
     if (finishMessage === "Sweep ended.") {
       status("capture", "Checking book prices…");
       try {
-        await request(session.base + "/price", { method: "POST" }, 45000);
+        await request(session.base + "/price", { method: "POST" }, 110000);
       } catch {
         finishMessage = "Sweep ended. Book pricing unavailable.";
       }
     }
     status("capture", "Checking non-book items…");
     try {
-      await request(session.base + "/detect-items", { method: "POST" }, 30000);
+      await request(session.base + "/detect-items", { method: "POST" }, 45000);
     } catch {
       finishMessage += " Non-book detection unavailable.";
     }

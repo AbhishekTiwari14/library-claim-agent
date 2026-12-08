@@ -1,13 +1,15 @@
 """Read current public product offers from the supported Indian retailers."""
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
-from time import perf_counter
+from threading import Lock
+from time import monotonic, perf_counter, sleep
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -16,6 +18,8 @@ BOOKCHOR = "https://www.bookchor.com"
 SEARCH = "https://search.bookscape.com/prod_wNsQn7vy/search"
 HOSTS = {"bookscape.com", "search.bookscape.com", "www.bookchor.com"}
 PHYSICAL = {"paperback", "hardcover", "hardback"}
+_HOST_LOCKS = {host: Lock() for host in HOSTS}
+_HOST_NEXT_AT: dict[str, float] = {}
 
 
 @dataclass(frozen=True)
@@ -37,15 +41,38 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _host_min_interval_s() -> float:
+    raw = os.environ.get("PRICING_HOST_MIN_INTERVAL_S", "").strip()
+    if not raw:
+        return 0.2
+    try:
+        return max(0.0, min(5.0, float(raw)))
+    except ValueError:
+        return 0.2
+
+
 def fetch(url: str, deadline: float, *, hosts: set[str] | None = None) -> str:
     parts = urlsplit(url)
+    allowed = hosts if hosts is not None else HOSTS
     if (
         parts.scheme != "https"
-        or parts.hostname not in (hosts if hosts is not None else HOSTS)
+        or parts.hostname not in allowed
         or parts.username is not None
         or parts.port is not None
     ):
         raise ValueError("Unsupported retailer URL")
+    host = parts.hostname or ""
+    interval = _host_min_interval_s()
+    if interval > 0 and host in _HOST_LOCKS:
+        with _HOST_LOCKS[host]:
+            now = monotonic()
+            target = max(now, _HOST_NEXT_AT.get(host, 0.0))
+            wait_s = max(0.0, target - now)
+            if perf_counter() + wait_s >= deadline:
+                raise TimeoutError("Pricing time limit reached")
+            _HOST_NEXT_AT[host] = target + interval
+        if wait_s > 0:
+            sleep(wait_s)
     remaining = deadline - perf_counter()
     if remaining <= 0:
         raise TimeoutError("Pricing time limit reached")

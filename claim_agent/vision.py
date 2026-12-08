@@ -32,20 +32,74 @@ DEFAULT_RPM = 6.0
 DEFAULT_REQUEST_TIMEOUT_S = 35.0
 DEFAULT_DEADLINE_S = 110.0
 
-PROMPT = """Inventory every visible physical book (upright, tilted, or horizontally stacked) in this image.
-Rules:
-1. Return ONE entry per distinct visible physical book. Never merge adjacent books into one box.
+PROMPT = """Inventory every visible physical book (upright, tilted, or horizontally stacked) AND every distinct portable or furniture non-book household/library item in this image.
+Book rules:
+1. Under books, return ONE entry per distinct visible physical book. Never merge adjacent books into one box.
 2. Coordinate order for box_2d MUST be [ymin, xmin, ymax, xmax] normalized to 0..1000 integers (top, left, bottom, right).
 3. Populate title, author, publisher, edition, or isbn ONLY when that field is explicitly readable on the book in this image. Otherwise return null.
 4. Never infer missing words of a cropped/blurry title or guess a title, author, or subtitle from cover color, course code, spine style, or prior knowledge. If unreadable or incomplete, set title=null, status="unidentified", and explain in uncertainty_reason.
-5. Copy verbatim_text strictly from what is readable on that physical book; do not invent or complete unseen characters.
-6. Do NOT count desk dividers, walls, shelves, electronics, cans, bottles, chairs, bags, or other non-book objects as books.
-7. Never assume two books with identical or similar titles are the same physical copy; emit one entry per visible physical copy.
-8. Set status="needs_appraisal" only if the book explicitly shows rare, signed, autographed, or antiquarian markings."""
+5. Copy book verbatim_text strictly from what is readable on that physical book; do not invent or complete unseen characters.
+6. Never assume two books with identical or similar titles are the same physical copy; emit one entry per visible physical copy.
+7. Set status="needs_appraisal" on a book only if it explicitly shows rare, signed, autographed, or antiquarian markings.
 
-PROMPT_VERSION = "v1-" + hashlib.sha256(PROMPT.encode("utf-8")).hexdigest()[:12]
+Non-book item rules:
+8. Under items, list distinct visible non-book items such as chair, table, laptop, headphones, backpack, bottle, cup, beverage can, computer mouse, keyboard, remote control, drawing tablet, power strip, artwork, or portrait.
+9. Do NOT include books, room walls, floors, ceilings, windows, doors, fixed shelves, or plain red/colored desk partition dividers under items.
+10. Only populate item brand_model when explicitly printed/readable on the object; otherwise return null. Never invent dimensions or prices.
+11. Copy item verbatim_text strictly from readable markings on the item, record visible condition/damage in condition_note if notable, and explain uncertainties in uncertainty_reason.
+12. Set needs_appraisal=true on artwork, portraits, antiques, or clearly unique collectible objects."""
+
+PROMPT_VERSION = "v2-" + hashlib.sha256(PROMPT.encode("utf-8")).hexdigest()[:12]
 _PLACEHOLDERS = {"", "null", "none", "n/a", "na", "unknown", "unreadable", "-"}
 _CACHE_LOCK = Lock()
+_CATEGORY_ALIASES = {
+    "office chair": "chair",
+    "mesh chair": "chair",
+    "swivel chair": "chair",
+    "desk chair": "chair",
+    "study chair": "chair",
+    "coffee mug": "cup",
+    "ceramic mug": "cup",
+    "mug": "cup",
+    "water bottle": "bottle",
+    "thermos bottle": "bottle",
+    "thermos": "bottle",
+    "flask": "bottle",
+    "insulated bottle": "bottle",
+    "laptop computer": "laptop",
+    "notebook computer": "laptop",
+    "remote": "remote control",
+    "tv remote": "remote control",
+    "mouse": "computer mouse",
+    "bag": "backpack",
+    "rucksack": "backpack",
+    "painting": "artwork",
+    "framed artwork": "artwork",
+    "wall art": "artwork",
+    "art print": "artwork",
+    "soda can": "beverage can",
+    "drink can": "beverage can",
+    "aluminum can": "beverage can",
+    "graphics tablet": "drawing tablet",
+    "pen tablet": "drawing tablet",
+    "earphones": "headphones",
+    "headset": "headphones",
+}
+_ART_CATEGORIES = {"artwork", "portrait"}
+_EXCLUDED_STRUCTURAL_CATEGORIES = {
+    "book",
+    "books",
+    "wall",
+    "floor",
+    "ceiling",
+    "shelf",
+    "shelving",
+    "bookshelf",
+    "bookcase",
+    "desk divider",
+    "partition",
+    "divider",
+}
 
 
 class BookObservationOut(BaseModel):
@@ -78,8 +132,42 @@ class BookObservationOut(BaseModel):
     )
 
 
+class ItemObservationOut(BaseModel):
+    box_2d: list[int | float] = Field(
+        description="Tight bounding box [ymin, xmin, ymax, xmax] normalized to 0..1000.",
+        min_length=4,
+        max_length=4,
+    )
+    category: str = Field(
+        description="Concise singular category name, e.g. chair, laptop, headphones, backpack, bottle, cup, artwork."
+    )
+    description: str | None = Field(
+        default=None, description="Brief factual visual description, or null."
+    )
+    material: str | None = Field(
+        default=None, description="Visibly clear material, or null."
+    )
+    brand_model: str | None = Field(
+        default=None, description="Explicitly readable brand/model text, or null."
+    )
+    verbatim_text: str | None = Field(
+        default=None, description="Exact readable markings on the item, or null."
+    )
+    condition_note: str | None = Field(
+        default=None, description="Visible wear or condition observation, or null."
+    )
+    uncertainty_reason: str | None = Field(
+        default=None, description="Reason for blank or uncertain fields, or null."
+    )
+    needs_appraisal: bool = Field(
+        default=False,
+        description="True only for artwork, portraits, antiques, or unique collectibles.",
+    )
+
+
 class FrameBooksOut(BaseModel):
     books: list[BookObservationOut] = Field(default_factory=list)
+    items: list[ItemObservationOut] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -99,6 +187,23 @@ class ValidatedBookProposal:
     processing_ms: float
 
 
+@dataclass(frozen=True)
+class ValidatedItemProposal:
+    frame: Frame
+    observation_index: int
+    box: FrameBookBox
+    category: str
+    description: str | None
+    material: str | None
+    brand_model: str | None
+    verbatim_text: str | None
+    condition_note: str | None
+    uncertainty_reason: str | None
+    needs_appraisal: bool
+    model: str
+    processing_ms: float
+
+
 @dataclass
 class VisionSweepResult:
     mode: Literal["vision", "partial_vision", "disabled", "fallback"]
@@ -113,6 +218,10 @@ class VisionSweepResult:
     frame_proposals: list[tuple[Frame, bytes, list[ValidatedBookProposal]]] = field(
         default_factory=list
     )
+    item_proposals: list[tuple[Frame, bytes, list[ValidatedItemProposal]]] = field(
+        default_factory=list
+    )
+    schema_has_items: bool = False
     reviews: list[Review] = field(default_factory=list)
     processing_ms: float = 0.0
 
@@ -309,16 +418,46 @@ def _richness_score(proposal: ValidatedBookProposal) -> tuple[int, int, int]:
     return (identified, fields, len(proposal.verbatim_text or ""))
 
 
-def validate_frame_response(
+def _normalize_item_category(raw_category: str | None) -> str | None:
+    cleaned = _clean_text(raw_category)
+    if cleaned is None:
+        return None
+    lowered = cleaned.casefold()
+    if lowered in _EXCLUDED_STRUCTURAL_CATEGORIES:
+        return None
+    normalized = _CATEGORY_ALIASES.get(lowered, lowered)
+    return None if normalized in _EXCLUDED_STRUCTURAL_CATEGORIES else normalized
+
+
+def _item_richness_score(proposal: ValidatedItemProposal) -> tuple[int, int, int]:
+    fields = sum(
+        bool(v)
+        for v in (
+            proposal.brand_model,
+            proposal.description,
+            proposal.material,
+            proposal.condition_note,
+            proposal.verbatim_text,
+        )
+    )
+    return (1 if proposal.brand_model else 0, fields, len(proposal.verbatim_text or ""))
+
+
+def validate_frame_inventory(
     raw_json: str,
     frame: Frame,
     image_bytes: bytes,
     model: str,
     processing_ms: float,
-) -> tuple[list[ValidatedBookProposal], list[Review]]:
-    """Parse and conservatively validate Gemini observations for a single saved frame."""
-    parsed = FrameBooksOut.model_validate_json(raw_json)
+) -> tuple[
+    list[ValidatedBookProposal], list[ValidatedItemProposal], list[Review], bool
+]:
+    """Parse and conservatively validate books and non-book items for one frame."""
+    raw_obj = json.loads(raw_json)
+    has_items_field = isinstance(raw_obj, dict) and "items" in raw_obj
+    parsed = FrameBooksOut.model_validate(raw_obj)
     proposals: list[ValidatedBookProposal] = []
+    item_proposals: list[ValidatedItemProposal] = []
     reviews: list[Review] = []
     with Image.open(BytesIO(image_bytes)) as source:
         rgb = source.convert("RGB")
@@ -326,8 +465,8 @@ def validate_frame_response(
     width_px = frame.width_px if frame.width_px > 0 else actual_w
     height_px = frame.height_px if frame.height_px > 0 else actual_h
 
-    for index, raw_item in enumerate(parsed.books):
-        px_box = norm_box_to_pixels(raw_item.box_2d, width_px, height_px)
+    for index, raw_book in enumerate(parsed.books):
+        px_box = norm_box_to_pixels(raw_book.box_2d, width_px, height_px)
         if px_box is None:
             reviews.append(
                 Review(
@@ -338,16 +477,16 @@ def validate_frame_response(
             )
             continue
 
-        title = _clean_text(raw_item.title)
-        author = _clean_text(raw_item.author)
-        publisher = _clean_text(raw_item.publisher)
-        edition = _clean_text(raw_item.edition)
-        isbn = _clean_isbn(raw_item.isbn)
-        verbatim = _clean_text(raw_item.verbatim_text)
-        reason = _clean_text(raw_item.uncertainty_reason)
-        status = raw_item.status
+        title = _clean_text(raw_book.title)
+        author = _clean_text(raw_book.author)
+        publisher = _clean_text(raw_book.publisher)
+        edition = _clean_text(raw_book.edition)
+        isbn = _clean_isbn(raw_book.isbn)
+        verbatim = _clean_text(raw_book.verbatim_text)
+        reason = _clean_text(raw_book.uncertainty_reason)
+        status = raw_book.status
 
-        if raw_item.isbn and isbn is None:
+        if raw_book.isbn and isbn is None:
             note = "Discarded unverified non-ISBN code returned by vision model."
             reason = f"{reason} {note}".strip() if reason else note
 
@@ -410,6 +549,97 @@ def validate_frame_response(
 
         proposals.append(candidate)
 
+    for index, raw_item in enumerate(parsed.items):
+        px_box = norm_box_to_pixels(raw_item.box_2d, width_px, height_px)
+        if px_box is None:
+            reviews.append(
+                Review(
+                    ref_id=uuid5(frame.id, f"vision-item-rejected:{index}"),
+                    reason="Discarded malformed, out-of-bounds, or degenerate non-book vision bounding box.",
+                    frame_ref=frame.frame_ref,
+                )
+            )
+            continue
+        category = _normalize_item_category(raw_item.category)
+        if category is None:
+            continue
+        box_evidence = FrameBookBox(frame_ref=frame.frame_ref, bbox_xyxy=px_box)
+        if any(_box_iou(book.box.bbox_xyxy, px_box) >= 0.65 for book in proposals):
+            continue
+        if panel_like_region(rgb, px_box) and category not in _ART_CATEGORIES:
+            reviews.append(
+                Review(
+                    ref_id=uuid5(frame.id, f"vision-item-panel:{index}"),
+                    reason="Excluded broad low-detail surface from non-book items.",
+                    evidence=box_evidence,
+                )
+            )
+            continue
+        brand_model = _clean_text(raw_item.brand_model)
+        verbatim = _clean_text(raw_item.verbatim_text)
+        condition_note = _clean_text(raw_item.condition_note)
+        uncertainty = _clean_text(raw_item.uncertainty_reason)
+        combined = " ".join(
+            part
+            for part in (
+                category,
+                _clean_text(raw_item.description),
+                condition_note,
+                verbatim,
+            )
+            if part
+        )
+        needs_appraisal = (
+            raw_item.needs_appraisal
+            or category in _ART_CATEGORIES
+            or bool(combined and EXCEPTIONAL.search(combined))
+        )
+        item_cand = ValidatedItemProposal(
+            frame=frame,
+            observation_index=index,
+            box=box_evidence,
+            category=category,
+            description=_clean_text(raw_item.description),
+            material=_clean_text(raw_item.material),
+            brand_model=brand_model,
+            verbatim_text=verbatim,
+            condition_note=condition_note,
+            uncertainty_reason=uncertainty,
+            needs_appraisal=needs_appraisal,
+            model=model,
+            processing_ms=processing_ms,
+        )
+        dup_item_idx = next(
+            (
+                i
+                for i, prior in enumerate(item_proposals)
+                if prior.category == category
+                and _box_iou(prior.box.bbox_xyxy, px_box) >= 0.70
+            ),
+            None,
+        )
+        if dup_item_idx is not None:
+            if _item_richness_score(item_cand) > _item_richness_score(
+                item_proposals[dup_item_idx]
+            ):
+                item_proposals[dup_item_idx] = item_cand
+            continue
+        item_proposals.append(item_cand)
+
+    return proposals, item_proposals, reviews, has_items_field
+
+
+def validate_frame_response(
+    raw_json: str,
+    frame: Frame,
+    image_bytes: bytes,
+    model: str,
+    processing_ms: float,
+) -> tuple[list[ValidatedBookProposal], list[Review]]:
+    """Parse and conservatively validate Gemini book observations for a saved frame."""
+    proposals, _, reviews, _ = validate_frame_inventory(
+        raw_json, frame, image_bytes, model, processing_ms
+    )
     return proposals, reviews
 
 
@@ -577,11 +807,47 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
     req_timeout = vision_request_timeout_s()
 
     results_by_id: dict[
-        UUID, tuple[Frame, bytes, list[ValidatedBookProposal], list[Review], bool]
+        UUID,
+        tuple[
+            Frame,
+            bytes,
+            list[ValidatedBookProposal],
+            list[ValidatedItemProposal],
+            list[Review],
+            bool,
+            bool,
+        ],
     ] = {}
     errors: list[tuple[Frame, str]] = []
     quota_hit = False
     abort_lock = Lock()
+    reuse_legacy_books = os.environ.get(
+        "GEMINI_VISION_REUSE_V1_CACHE", ""
+    ).strip().casefold() in {"1", "true", "yes"}
+
+    def _try_cache(frame: Frame, data: bytes, cached: dict | None) -> bool:
+        if cached is None:
+            return False
+        try:
+            raw_json = cached.get("raw_json") or json.dumps(
+                {"books": cached.get("books", [])}
+            )
+            latency_ms = float(cached.get("latency_ms") or 0.0)
+            props, item_props, revs, has_items = validate_frame_inventory(
+                raw_json, frame, data, model_name, latency_ms
+            )
+            results_by_id[frame.id] = (
+                frame,
+                data,
+                props,
+                item_props,
+                revs,
+                True,
+                has_items,
+            )
+            return True
+        except (ValidationError, ValueError, TypeError):
+            return False
 
     def process_frame(item: tuple[Frame, dict, bytes]) -> None:
         nonlocal quota_hit
@@ -589,33 +855,35 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
         ckey = cache_key(frame.sha256, model_name)
         with _CACHE_LOCK:
             cached = store.cached_vision(ckey)
-        if cached is not None:
-            try:
-                raw_json = cached.get("raw_json") or json.dumps(
-                    {"books": cached.get("books", [])}
-                )
-                latency_ms = float(cached.get("latency_ms") or 0.0)
-                props, revs = validate_frame_response(
-                    raw_json, frame, data, model_name, latency_ms
-                )
-                results_by_id[frame.id] = (frame, data, props, revs, True)
+        if _try_cache(frame, data, cached):
+            return
+        if reuse_legacy_books:
+            with _CACHE_LOCK:
+                legacy = store.cached_vision_legacy(frame.sha256, model_name)
+            if _try_cache(frame, data, legacy):
                 return
-            except (ValidationError, ValueError, TypeError):
-                pass
+
+        def _fallback_legacy() -> bool:
+            with _CACHE_LOCK:
+                legacy = store.cached_vision_legacy(frame.sha256, model_name)
+            return _try_cache(frame, data, legacy)
 
         with abort_lock:
             if quota_hit:
-                errors.append((frame, "Stopped after Gemini API quota/rate limit."))
+                if not _fallback_legacy():
+                    errors.append((frame, "Stopped after Gemini API quota/rate limit."))
                 return
 
         if not limiter.acquire(deadline):
-            errors.append((frame, "Skipped before Gemini request timeout budget."))
+            if not _fallback_legacy():
+                errors.append((frame, "Skipped before Gemini request timeout budget."))
             return
 
         last_exc: Exception | None = None
         for attempt in range(2):
             if monotonic() >= deadline:
-                errors.append((frame, "Gemini Vision deadline exceeded."))
+                if not _fallback_legacy():
+                    errors.append((frame, "Gemini Vision deadline exceeded."))
                 return
             req_start = perf_counter()
             try:
@@ -624,7 +892,7 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                     data, model=model_name, api_key=key_secret, timeout_s=remaining
                 )
                 latency_ms = round((perf_counter() - req_start) * 1000, 2)
-                props, revs = validate_frame_response(
+                props, item_props, revs, has_items = validate_frame_inventory(
                     raw_json, frame, data, model_name, latency_ms
                 )
                 payload = {
@@ -636,26 +904,36 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
                     store.save_vision_cache(
                         ckey, frame.sha256, model_name, PROMPT_VERSION, payload
                     )
-                results_by_id[frame.id] = (frame, data, props, revs, False)
+                results_by_id[frame.id] = (
+                    frame,
+                    data,
+                    props,
+                    item_props,
+                    revs,
+                    False,
+                    has_items,
+                )
                 return
             except (ValidationError, ValueError) as exc:
-                errors.append(
-                    (frame, f"Malformed Gemini Vision payload rejected: {exc}")
-                )
+                if not _fallback_legacy():
+                    errors.append(
+                        (frame, f"Malformed Gemini Vision payload rejected: {exc}")
+                    )
                 return
             except Exception as exc:  # noqa: BLE001 - External SDK raises provider/transport errors outside stdlib.
                 last_exc = exc
                 if _is_quota_error(exc):
                     with abort_lock:
                         quota_hit = True
-                    errors.append(
-                        (frame, "Gemini Vision API quota/rate limit reached (429).")
-                    )
+                    if not _fallback_legacy():
+                        errors.append(
+                            (frame, "Gemini Vision API quota/rate limit reached (429).")
+                        )
                     return
                 if attempt == 0 and monotonic() + 1.5 < deadline:
                     sleep(1.0)
                     continue
-        if last_exc is not None:
+        if last_exc is not None and not _fallback_legacy():
             errors.append(
                 (frame, f"Gemini Vision request failed: {type(last_exc).__name__}.")
             )
@@ -666,15 +944,22 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
             fut.result()
 
     ordered_proposals: list[tuple[Frame, bytes, list[ValidatedBookProposal]]] = []
+    ordered_items: list[tuple[Frame, bytes, list[ValidatedItemProposal]]] = []
     reviews: list[Review] = []
     cached_count = 0
+    schema_has_items = False
     for frame, _, _ in selected:
         if frame.id in results_by_id:
-            f_obj, data, props, revs, from_cache = results_by_id[frame.id]
+            f_obj, data, props, item_props, revs, from_cache, has_items = results_by_id[
+                frame.id
+            ]
             ordered_proposals.append((f_obj, data, props))
+            ordered_items.append((f_obj, data, item_props))
             reviews.extend(revs)
             if from_cache:
                 cached_count += 1
+            if has_items:
+                schema_has_items = True
 
     for frame, message in errors:
         reviews.append(
@@ -725,6 +1010,8 @@ def analyze_sweep_with_vision(store: Storage, sweep_id: UUID) -> VisionSweepResu
             else None
         ),
         frame_proposals=ordered_proposals,
+        item_proposals=ordered_items,
+        schema_has_items=schema_has_items,
         reviews=reviews,
         processing_ms=round((perf_counter() - started) * 1000, 2),
     )
